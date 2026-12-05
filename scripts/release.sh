@@ -5,14 +5,21 @@
 # written to dist/release-VERSION.log.
 #
 # Usage, from anywhere in the repository:
-#   scripts/release.sh 0.1.0
+#   scripts/release.sh 0.1.1
 #
 # HEAD must be tagged vVERSION and the working tree must be clean, so the
 # files match a commit anyone can check out. ALLOW_UNTAGGED=1 skips the tag
 # check for a trial build. Set GO to use a particular go binary.
+#
+# The Mac binaries are signed with a Developer ID certificate and the Mac
+# zips are notarized by Apple, using rcodesign and the files that
+# scripts/mac-signing-setup.sh describes, in REPINIT_SIGNING_DIR
+# (default ~/.config/repinit/signing). MAC_UNSIGNED=1 builds them unsigned
+# instead. Signing adds a timestamp, so the Mac files differ from one build
+# to the next; the other files are reproducible.
 set -euo pipefail
 
-version=${1:?usage: scripts/release.sh VERSION (for example 0.1.0)}
+version=${1:?usage: scripts/release.sh VERSION (for example 0.1.1)}
 version=${version#v}
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -23,7 +30,15 @@ exec > >(tee "$log") 2>&1
 
 GO=${GO:-$(command -v go || echo "$HOME/.local/go/bin/go")}
 PY=${PY:-/usr/bin/python3}
+RCODESIGN=${RCODESIGN:-$(command -v rcodesign || echo "$HOME/.local/bin/rcodesign")}
 helper="$root/scripts/release_helper.py"
+signing=${REPINIT_SIGNING_DIR:-$HOME/.config/repinit/signing}
+mac_key=$signing/developer-id.key
+mac_cert=$signing/developerID_application.cer
+notary_key=$signing/app-store-connect-api-key.json
+mac_id=com.github.crypto2099.repinit
+sign_mac=1
+[ "${MAC_UNSIGNED:-}" = 1 ] && sign_mac=0
 
 if [ -n "$(git status --porcelain)" ]; then
 	echo "error: the working tree has uncommitted changes; commit them first" >&2
@@ -32,6 +47,26 @@ fi
 if [ "$(git describe --exact-match --tags HEAD 2>/dev/null || true)" != "v$version" ] && [ "${ALLOW_UNTAGGED:-}" != 1 ]; then
 	echo "error: HEAD is not tagged v$version" >&2
 	exit 1
+fi
+
+if [ $sign_mac = 1 ]; then
+	for f in "$RCODESIGN" "$mac_key" "$mac_cert" "$notary_key"; do
+		if [ ! -r "$f" ]; then
+			echo "error: $f is missing; see scripts/mac-signing-setup.sh, or set MAC_UNSIGNED=1" >&2
+			exit 1
+		fi
+	done
+	# rcodesign exits 0 even when Apple refuses the key, so read the reply.
+	# Checking now stops the run before anything is built.
+	echo "checking the notarization key with Apple"
+	reply=$("$RCODESIGN" notary-list --api-key-file "$notary_key" 2>&1)
+	if grep -q '"errors"' <<<"$reply"; then
+		echo "$reply" | grep -E '"(status|title|detail)"' >&2 || true
+		echo "error: Apple's notary service refused the API key" >&2
+		exit 1
+	fi
+else
+	echo "warning: MAC_UNSIGNED=1, so the Mac files are not signed or notarized"
 fi
 
 commit=$(git rev-parse HEAD)
@@ -62,6 +97,16 @@ for t in "${targets[@]}"; do
 		-ldflags "-s -w -X main.version=$version" \
 		-o "$work/$goos-$goarch/$exe" ./cmd/repinit
 done
+
+if [ $sign_mac = 1 ]; then
+	for arch in arm64 amd64; do
+		echo "signing darwin/$arch"
+		"$RCODESIGN" sign --for-notarization --code-signature-flags runtime \
+			--binary-identifier "$mac_id" \
+			--pem-file "$mac_key" --certificate-der-file "$mac_cert" \
+			"$work/darwin-$arch/repinit"
+	done
+fi
 
 # The binaries include the Go runtime and every module listed below, so
 # their license texts ship with them.
@@ -119,9 +164,19 @@ for f in "$work"/*/repinit "$work"/*/repinit.exe; do
 		exit 1
 	fi
 done
-# Apple silicon refuses to run arm64 code without a signature; Go's linker
-# adds an ad-hoc one, and this confirms it is there.
+# Apple silicon refuses to run arm64 code without a signature; even an
+# unsigned build carries the ad-hoc one Go's linker adds.
 "$PY" -I "$helper" has-signature "$work/darwin-arm64/repinit"
+if [ $sign_mac = 1 ]; then
+	for arch in arm64 amd64; do
+		info=$("$RCODESIGN" print-signature-info "$work/darwin-$arch/repinit" 2>&1)
+		if ! grep -q 'CodeSignatureFlags(RUNTIME)' <<<"$info" || ! grep -q 'Developer ID Application' <<<"$info"; then
+			echo "error: darwin/$arch is not signed with Developer ID and the hardened runtime" >&2
+			exit 1
+		fi
+		echo "  darwin/$arch: signed with Developer ID, hardened runtime"
+	done
+fi
 native=$("$GO" env GOHOSTOS)-$("$GO" env GOHOSTARCH)
 if [ -x "$work/$native/repinit" ]; then
 	got=$("$work/$native/repinit" -version)
@@ -130,6 +185,20 @@ if [ -x "$work/$native/repinit" ]; then
 		exit 1
 	fi
 	echo "  $native binary reports version $got"
+fi
+
+# Apple cannot staple a ticket to a bare binary or a zip, so macOS looks
+# the notarization up online the first time the program is opened.
+if [ $sign_mac = 1 ]; then
+	for z in "$out"/*-mac-*.zip; do
+		echo "notarizing $(basename "$z"); Apple usually takes a few minutes"
+		"$RCODESIGN" notary-submit --api-key-file "$notary_key" --wait --max-wait-seconds 1800 "$z" 2>&1 |
+			tee "$work/notary-$(basename "$z").txt"
+		if ! grep -q 'Accepted' "$work/notary-$(basename "$z").txt"; then
+			echo "error: Apple did not accept $(basename "$z")" >&2
+			exit 1
+		fi
+	done
 fi
 
 (cd "$out" && sha256sum -- * >SHA256SUMS.txt)

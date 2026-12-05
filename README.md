@@ -34,7 +34,7 @@ Get the file for your computer from the [latest release](https://github.com/cryp
 
 To check which Mac you have, open the Apple menu and choose About This Mac. If it lists a **Chip** such as Apple M1, use the Apple chip file. If it lists a **Processor** made by Intel, use the Intel file.
 
-The program is not signed with an Apple or Microsoft developer certificate, so your computer warns you the first time you open it. The steps below get past that warning.
+The Mac version is signed with a Developer ID certificate and notarized by Apple. The Windows version is not signed with a Microsoft developer certificate, so Windows warns you the first time you open it, and the Windows steps below get past that warning.
 
 ### Windows
 
@@ -49,14 +49,10 @@ If Windows says Smart App Control blocked the program, there is no way to allow 
 
 1. Download the `.zip` file and double-click it in your Downloads folder. This makes a folder whose name starts with `repinit`.
 2. Open that folder and double-click `repinit`.
-3. macOS says it cannot open the program, or that Apple cannot check it for malicious software. Click **Done**.
-4. Open the Apple menu, choose **System Settings**, then **Privacy & Security**. Scroll down to the Security section, which mentions repinit, and click **Open Anyway**. The button stays there for about an hour after step 3.
-5. Enter your login password and click **OK**. If macOS asks again whether to open repinit, click **Open**.
-6. A Terminal window opens and the program starts asking questions.
+3. The first time, macOS asks whether you are sure you want to open it, because it was downloaded from the internet. Click **Open**. Your Mac checks the program with Apple at this point, so it needs to be online.
+4. A Terminal window opens and the program starts asking questions.
 
-Steps 3 to 5 are needed only the first time.
-
-If no Open Anyway button appears, open the Terminal app, type `xattr -d com.apple.quarantine ` (with a space at the end), drag the `repinit` file from Finder into the Terminal window, and press Enter. Then double-click `repinit` again.
+If macOS says it cannot open repinit instead, click **Done**. Then open the Apple menu, choose **System Settings**, then **Privacy & Security**, scroll down to the Security section, click **Open Anyway**, and enter your login password.
 
 ### Linux
 
@@ -118,8 +114,8 @@ For repeat runs and support, these options can be given on the command line:
 
 Each release includes `SHA256SUMS.txt`, with a checksum for every file. To check a download, compute its checksum and compare it with the line for that file:
 
-- Windows (PowerShell): `Get-FileHash repinit-0.1.0-windows.exe`
-- Mac: `shasum -a 256 repinit-0.1.0-mac-apple-chip.zip`
+- Windows (PowerShell): `Get-FileHash repinit-*-windows.exe`
+- Mac: `shasum -a 256 repinit-*-mac-*.zip`
 - Linux: `sha256sum -c SHA256SUMS.txt --ignore-missing`
 
 ## Problems
