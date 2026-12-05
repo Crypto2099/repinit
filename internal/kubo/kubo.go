@@ -1,0 +1,309 @@
+// Package kubo is a client for the RPC API of a Kubo node, which is also
+// what IPFS Desktop runs.
+package kubo
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/crypto2099/repinit/internal/netutil"
+)
+
+// DefaultAPI is where Kubo and IPFS Desktop listen by default.
+const DefaultAPI = "http://127.0.0.1:5001"
+
+// Client talks to one node. Every RPC call is a POST; Kubo answers a GET
+// with 405.
+type Client struct {
+	Base string
+	// Auth, if set, is the node's API secret, in any of the forms Kubo's
+	// API.Authorizations AuthSecret takes: "bearer:TOKEN", "basic:USER:PASS",
+	// or a bare token. It is never logged.
+	Auth string
+	HTTP *http.Client
+	// Idle bounds how long a call may go without progress.
+	Idle time.Duration
+}
+
+// New returns a client for an API address given as a URL
+// ("http://192.168.1.20:5001"), a host and port ("192.168.1.20:5001"), or a
+// multiaddr as IPFS Desktop shows it ("/ip4/192.168.1.20/tcp/5001").
+func New(addr string) (*Client, error) {
+	base, err := NormalizeAddr(addr)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{Base: base, HTTP: &http.Client{}, Idle: 3 * time.Minute}, nil
+}
+
+// NormalizeAddr turns the forms New accepts into a base URL.
+func NormalizeAddr(addr string) (string, error) {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return DefaultAPI, nil
+	}
+	if strings.HasPrefix(addr, "/") {
+		parts := strings.Split(strings.Trim(addr, "/"), "/")
+		if len(parts) < 4 || parts[2] != "tcp" {
+			return "", fmt.Errorf("cannot read the address %q; expected something like /ip4/127.0.0.1/tcp/5001", addr)
+		}
+		host := parts[1]
+		switch parts[0] {
+		case "ip4", "dns", "dns4", "dns6":
+		case "ip6":
+			host = "[" + host + "]"
+		default:
+			return "", fmt.Errorf("cannot read the address %q", addr)
+		}
+		return "http://" + host + ":" + parts[3], nil
+	}
+	if !strings.Contains(addr, "://") {
+		addr = "http://" + addr
+	}
+	u, err := url.Parse(addr)
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("cannot read the address %q", addr)
+	}
+	if u.Port() == "" {
+		u.Host += ":5001"
+	}
+	return u.Scheme + "://" + u.Host, nil
+}
+
+// authHeader turns an API secret into an Authorization header value.
+func authHeader(secret string) string {
+	secret = strings.TrimSpace(secret)
+	switch {
+	case secret == "":
+		return ""
+	case strings.HasPrefix(strings.ToLower(secret), "bearer:"):
+		return "Bearer " + secret[len("bearer:"):]
+	case strings.HasPrefix(strings.ToLower(secret), "basic:"):
+		return "Basic " + base64.StdEncoding.EncodeToString([]byte(secret[len("basic:"):]))
+	}
+	return "Bearer " + secret
+}
+
+// Error is an unsuccessful RPC response.
+type Error struct {
+	Status  int
+	Message string
+}
+
+func (e *Error) Error() string {
+	switch e.Status {
+	case http.StatusUnauthorized:
+		return "the IPFS node needs an API password (HTTP 401)"
+	case http.StatusForbidden:
+		return "the IPFS node refused the request (HTTP 403); its API may only accept requests from certain origins"
+	}
+	if e.Message != "" {
+		return fmt.Sprintf("IPFS node error (HTTP %d): %s", e.Status, e.Message)
+	}
+	return fmt.Sprintf("IPFS node error (HTTP %d)", e.Status)
+}
+
+func (c *Client) post(ctx context.Context, cmd string, q url.Values, body io.Reader, contentType string) (*http.Response, *netutil.IdleTimeout, error) {
+	ctx, idle := netutil.WithIdleTimeout(ctx, c.Idle)
+	u := c.Base + "/api/v0/" + cmd
+	if len(q) > 0 {
+		u += "?" + q.Encode()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, body)
+	if err != nil {
+		idle.Stop()
+		return nil, nil, err
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	if h := authHeader(c.Auth); h != "" {
+		req.Header.Set("Authorization", h)
+	}
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		idle.Stop()
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
+		if idle.Fired() {
+			return nil, nil, fmt.Errorf("the IPFS node did not answer within %s", c.Idle)
+		}
+		return nil, nil, fmt.Errorf("cannot reach the IPFS node at %s: %w", c.Base, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		defer resp.Body.Close()
+		defer idle.Stop()
+		var e struct{ Message string }
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if json.Unmarshal(b, &e) != nil {
+			e.Message = strings.TrimSpace(string(b))
+		}
+		return nil, nil, &Error{Status: resp.StatusCode, Message: netutil.Clean(e.Message, 300)}
+	}
+	return resp, idle, nil
+}
+
+// Version returns the node's Kubo version.
+func (c *Client) Version(ctx context.Context) (string, error) {
+	resp, idle, err := c.post(ctx, "version", nil, nil, "")
+	if err != nil {
+		return "", err
+	}
+	defer idle.Stop()
+	defer resp.Body.Close()
+	var v struct{ Version string }
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&v); err != nil {
+		return "", fmt.Errorf("unexpected answer from the IPFS node: %w", err)
+	}
+	return v.Version, nil
+}
+
+// PinAdd pins a CID recursively, fetching its blocks over the network if the
+// node does not have them. It returns once the pin is complete.
+//
+// Kubo reports progress every 500 ms whether or not anything was fetched, so
+// only a rising block count counts as progress: a node that cannot find the
+// content keeps reporting the same number, and the idle timeout ends the
+// call.
+func (c *Client) PinAdd(ctx context.Context, cid string) error {
+	q := url.Values{"arg": {cid}, "recursive": {"true"}, "progress": {"true"}}
+	resp, idle, err := c.post(ctx, "pin/add", q, nil, "")
+	if err != nil {
+		return err
+	}
+	defer idle.Stop()
+	defer resp.Body.Close()
+	dec := json.NewDecoder(resp.Body)
+	pinned := false
+	last := -1
+	for {
+		var msg struct {
+			Pins     []string
+			Progress int
+			Message  string
+			Type     string
+		}
+		if err := dec.Decode(&msg); err == io.EOF {
+			break
+		} else if err != nil {
+			if idle.Fired() {
+				return fmt.Errorf("the IPFS node found no more of %s for %s", cid, c.Idle)
+			}
+			return fmt.Errorf("reading pin/add answer: %w", err)
+		}
+		if msg.Type == "error" {
+			return &Error{Status: http.StatusInternalServerError, Message: netutil.Clean(msg.Message, 300)}
+		}
+		if msg.Progress > last {
+			last = msg.Progress
+			idle.Touch()
+		}
+		if len(msg.Pins) > 0 {
+			pinned = true
+		}
+	}
+	if e := resp.Trailer.Get("X-Stream-Error"); e != "" {
+		return &Error{Status: http.StatusInternalServerError, Message: netutil.Clean(e, 300)}
+	}
+	if !pinned {
+		return fmt.Errorf("the IPFS node did not confirm the pin for %s", cid)
+	}
+	return nil
+}
+
+// DagExport streams the DAG under cid as a CAR. The caller closes the body
+// and must verify what it reads: a failure partway through shows up only as
+// a short stream.
+func (c *Client) DagExport(ctx context.Context, cid string) (io.ReadCloser, error) {
+	q := url.Values{"arg": {cid}, "progress": {"false"}}
+	resp, idle, err := c.post(ctx, "dag/export", q, nil, "")
+	if err != nil {
+		return nil, err
+	}
+	return &idleBody{Reader: idle.Reader(resp.Body), body: resp.Body, idle: idle}, nil
+}
+
+type idleBody struct {
+	io.Reader
+	body io.Closer
+	idle *netutil.IdleTimeout
+}
+
+func (b *idleBody) Close() error {
+	b.idle.Stop()
+	return b.body.Close()
+}
+
+// ImportedRoot is one root reported by dag/import.
+type ImportedRoot struct {
+	CID      string
+	PinError string
+}
+
+// DagImport uploads a CAR and pins its roots.
+func (c *Client) DagImport(ctx context.Context, carPath string) ([]ImportedRoot, error) {
+	f, err := os.Open(carPath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	pr, pw := io.Pipe()
+	mw := multipart.NewWriter(pw)
+	go func() {
+		part, err := mw.CreateFormFile("file", filepath.Base(carPath))
+		if err == nil {
+			_, err = io.Copy(part, f)
+		}
+		if err == nil {
+			err = mw.Close()
+		}
+		pw.CloseWithError(err)
+	}()
+	q := url.Values{"pin-roots": {"true"}}
+	resp, idle, err := c.post(ctx, "dag/import", q, pr, mw.FormDataContentType())
+	if err != nil {
+		pr.CloseWithError(err)
+		return nil, err
+	}
+	defer idle.Stop()
+	defer resp.Body.Close()
+	var roots []ImportedRoot
+	dec := json.NewDecoder(idle.Reader(resp.Body))
+	for {
+		var msg struct {
+			Root *struct {
+				Cid struct {
+					Slash string `json:"/"`
+				}
+				PinErrorMsg string
+			}
+			Message string
+			Type    string
+		}
+		if err := dec.Decode(&msg); err == io.EOF {
+			break
+		} else if err != nil {
+			return roots, fmt.Errorf("reading dag/import answer: %w", err)
+		}
+		if msg.Type == "error" {
+			return roots, &Error{Status: http.StatusInternalServerError, Message: netutil.Clean(msg.Message, 300)}
+		}
+		if msg.Root != nil {
+			roots = append(roots, ImportedRoot{CID: msg.Root.Cid.Slash, PinError: msg.Root.PinErrorMsg})
+		}
+	}
+	return roots, nil
+}

@@ -1,0 +1,513 @@
+// Package backup is the stage that gets a verified CAR of every pinned CID
+// onto the user's disk, trying each source in turn.
+//
+// A CID is recorded as backed up only after its CAR has been written from a
+// complete DAG and then read back from disk and verified block by block.
+// Nothing here ever deletes a CAR.
+package backup
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/ipfs/go-cid"
+
+	"github.com/crypto2099/repinit/internal/blockfrost"
+	"github.com/crypto2099/repinit/internal/carfile"
+	"github.com/crypto2099/repinit/internal/fsutil"
+	"github.com/crypto2099/repinit/internal/manifest"
+	"github.com/crypto2099/repinit/internal/netutil"
+)
+
+// TmpDir is the scratch folder inside the working folder.
+const TmpDir = "tmp"
+
+// Config controls a backup run.
+type Config struct {
+	// Sources are tried in order for each CID.
+	Sources []Source
+	// Concurrency is how many CIDs are worked on at once.
+	Concurrency int
+	// SetAsideAfter is how many CIDs in a row a networked source may fail,
+	// with no success at all, before it is set aside for the rest of the
+	// run. Zero means never.
+	SetAsideAfter int
+	// Reverify re-reads every existing backup and redoes any that fail.
+	Reverify bool
+	// OnEvent, if set, is called for progress. Calls are serialized.
+	OnEvent func(Event)
+}
+
+// EventKind says what an Event reports.
+type EventKind int
+
+const (
+	EvBackedUp EventKind = iota
+	EvFailed
+	EvSetAside
+	EvRetrying
+)
+
+// Event reports progress.
+type Event struct {
+	Kind   EventKind
+	Done   int // CIDs finished so far in this pass
+	Total  int // CIDs to do in this pass
+	CID    string
+	Source string
+	Err    error
+}
+
+// Result summarizes a run.
+type Result struct {
+	Total       int // every CID in the manifest
+	AlreadyDone int // backed up by an earlier run
+	BackedUp    int // backed up by this run
+	Failed      int // tried and not backed up
+	Remaining   int // not tried because the run stopped
+	// Stopped is set when the run ended early: Blockfrost refused further
+	// requests, or the user interrupted.
+	Stopped  error
+	SetAside []string
+}
+
+// Run backs up every pinned CID in m that does not have a verified backup.
+func Run(ctx context.Context, m *manifest.Manifest, cfg Config) (Result, error) {
+	var res Result
+	if cfg.Concurrency < 1 {
+		cfg.Concurrency = 1
+	}
+	carDir := filepath.Join(m.Dir(), manifest.CARDir)
+	tmpDir := filepath.Join(m.Dir(), TmpDir)
+	for _, d := range []string{carDir, tmpDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return res, err
+		}
+	}
+	cleanTmp(tmpDir, carDir)
+
+	// Every CID any listing has shown is worked on, whatever its state:
+	// Blockfrost lists some pins as queued whose content is on the network,
+	// and a listing can come back incomplete, so a CID it dropped is kept.
+	// Pins in state pinned go first, so that misses on CIDs nobody has
+	// cannot get a source set aside before the pinned ones are tried.
+	var pinned, other []string
+	limits := map[string]int64{}
+	m.View(func(m *manifest.Manifest) {
+		for _, p := range m.Pins {
+			res.Total++
+			if p.Backup != nil && p.Backup.Status == manifest.BackupOK && !cfg.Reverify {
+				if fi, err := os.Stat(m.AbsPath(p.Backup.CAR)); err == nil && fi.Size() == p.Backup.CARSize {
+					res.AlreadyDone++
+					continue
+				}
+			}
+			if p.State == "pinned" {
+				pinned = append(pinned, p.CID)
+			} else {
+				other = append(other, p.CID)
+			}
+			limits[p.CID] = sizeLimit(p.Size)
+		}
+	})
+	todo := append(pinned, other...)
+
+	r := &runner{m: m, cfg: cfg, tmpDir: tmpDir, breakers: map[string]*breaker{}, limits: limits}
+	for _, s := range cfg.Sources {
+		r.breakers[s.Name()] = &breaker{}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	r.cancel = cancel
+
+	retry := r.pass(ctx, todo, cfg.Sources, true)
+
+	// CIDs that failed while a networked source was set aside get one more
+	// try from those sources, so setting one aside never costs a CID.
+	if len(retry) > 0 && r.stopped() == nil && ctx.Err() == nil {
+		var aside []Source
+		for _, s := range cfg.Sources {
+			if r.breakers[s.Name()].isSetAside() {
+				aside = append(aside, s)
+			}
+		}
+		r.emit(Event{Kind: EvRetrying, Total: len(retry)})
+		r.pass(ctx, retry, aside, false)
+	}
+
+	for _, s := range cfg.Sources {
+		if r.breakers[s.Name()].isSetAside() {
+			res.SetAside = append(res.SetAside, s.Name())
+		}
+	}
+	res.Stopped = r.stopped()
+	if res.Stopped == nil && ctx.Err() != nil {
+		res.Stopped = ctx.Err()
+	}
+	m.View(func(m *manifest.Manifest) {
+		for _, c := range todo {
+			p := m.Get(c)
+			switch {
+			case p.Backup != nil && p.Backup.Status == manifest.BackupOK:
+				res.BackedUp++
+			case p.Backup != nil && p.Backup.Status == manifest.BackupFailed:
+				res.Failed++
+			default:
+				res.Remaining++
+			}
+		}
+	})
+	return res, nil
+}
+
+// sizeLimit is the most a source may send for a pin of the listed size:
+// generous, since what Blockfrost's size counts is not documented, but
+// bounded, so one bad source cannot fill the disk.
+func sizeLimit(listed int64) int64 {
+	if listed <= 0 {
+		return 0
+	}
+	return max(4*listed, 256<<20)
+}
+
+type runner struct {
+	limits   map[string]int64
+	m        *manifest.Manifest
+	cfg      Config
+	tmpDir   string
+	breakers map[string]*breaker
+	cancel   context.CancelFunc
+
+	mu      sync.Mutex
+	stopErr error
+	emitMu  sync.Mutex
+}
+
+func (r *runner) stop(err error) {
+	r.mu.Lock()
+	if r.stopErr == nil {
+		r.stopErr = err
+	}
+	r.mu.Unlock()
+	r.cancel()
+}
+
+func (r *runner) stopped() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stopErr
+}
+
+func (r *runner) emit(e Event) {
+	if r.cfg.OnEvent == nil {
+		return
+	}
+	r.emitMu.Lock()
+	defer r.emitMu.Unlock()
+	r.cfg.OnEvent(e)
+}
+
+type progress struct {
+	done  atomic.Int32
+	total int
+}
+
+type outcome int
+
+const (
+	outOK outcome = iota
+	outFailed
+	outFailedWithSkips // failed, and some source was set aside
+	outAbandoned       // the run stopped before this CID finished
+)
+
+// pass works through cids with the given sources. It returns the CIDs that
+// failed while some source was set aside.
+func (r *runner) pass(ctx context.Context, cids []string, sources []Source, firstPass bool) []string {
+	pr := &progress{total: len(cids)}
+	jobs := make(chan string)
+	var mu sync.Mutex
+	var retry []string
+	var wg sync.WaitGroup
+	for range r.cfg.Concurrency {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for c := range jobs {
+				if r.one(ctx, c, sources, firstPass, pr) == outFailedWithSkips {
+					mu.Lock()
+					retry = append(retry, c)
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+feed:
+	for _, c := range cids {
+		select {
+		case jobs <- c:
+		case <-ctx.Done():
+			break feed
+		}
+	}
+	close(jobs)
+	wg.Wait()
+	return retry
+}
+
+// one backs up a single CID. On the first pass networked sources that have
+// been set aside are skipped and failures replace the attempts of earlier
+// runs; on the retry pass the new attempts are added to them.
+func (r *runner) one(ctx context.Context, c string, sources []Source, firstPass bool, pr *progress) outcome {
+	if ctx.Err() != nil {
+		return outAbandoned
+	}
+	carRel := manifest.CARPath(c)
+	carAbs := r.m.AbsPath(carRel)
+	id, err := cid.Decode(c)
+	if err != nil {
+		if err := r.recordFailed(c, []manifest.Attempt{{Source: "check", Error: "not a valid CID: " + err.Error()}}, !firstPass); err != nil {
+			r.stop(err)
+			return outAbandoned
+		}
+		r.emit(Event{Kind: EvFailed, CID: c, Err: err, Done: int(pr.done.Add(1)), Total: pr.total})
+		return outFailed
+	}
+
+	// A verified CAR already in place counts: an earlier run may have
+	// stopped after writing it but before saving its result.
+	if st, err := carfile.VerifyFile(carAbs, id); err == nil {
+		if err := r.recordExisting(c, carRel, st); err != nil {
+			r.stop(err)
+			return outAbandoned
+		}
+		r.emit(Event{Kind: EvBackedUp, CID: c, Source: "existing backup", Done: int(pr.done.Add(1)), Total: pr.total})
+		return outOK
+	}
+
+	var attempts []manifest.Attempt
+	skipped := false
+	for _, s := range sources {
+		b := r.breakers[s.Name()]
+		if firstPass && b.isSetAside() {
+			skipped = true
+			continue
+		}
+		st, detail, err := s.Fetch(ctx, id, r.tmpDir, r.limits[c])
+		if err == nil {
+			var stats carfile.Stats
+			stats, err = writeVerified(carAbs, id, st)
+			st.Close()
+			if err == nil {
+				b.success()
+				src := s.Name()
+				if detail != "" {
+					src += ": " + detail
+				}
+				if err := r.recordOK(c, src, carRel, stats, attempts, !firstPass); err != nil {
+					r.stop(err)
+					return outAbandoned
+				}
+				r.emit(Event{Kind: EvBackedUp, CID: c, Source: src, Done: int(pr.done.Add(1)), Total: pr.total})
+				return outOK
+			}
+		}
+		if blockfrost.IsStop(err) || isDiskFull(err) || errors.Is(err, ErrSave) {
+			if isDiskFull(err) {
+				err = fmt.Errorf("%w: %v", ErrDiskFull, err)
+			}
+			r.stop(err)
+			return outAbandoned
+		}
+		if ctx.Err() != nil {
+			return outAbandoned
+		}
+		attempts = append(attempts, manifest.Attempt{Source: s.Name(), Error: oneLine(err)})
+		if firstPass && s.Networked() && b.failure(r.cfg.SetAsideAfter) {
+			r.emit(Event{Kind: EvSetAside, Source: s.Name()})
+		}
+	}
+	if err := r.recordFailed(c, attempts, !firstPass); err != nil {
+		r.stop(err)
+		return outAbandoned
+	}
+	var last error
+	if len(attempts) > 0 {
+		last = errors.New(attempts[len(attempts)-1].Error)
+	}
+	r.emit(Event{Kind: EvFailed, CID: c, Err: last, Done: int(pr.done.Add(1)), Total: pr.total})
+	if skipped {
+		return outFailedWithSkips
+	}
+	return outFailed
+}
+
+// writeVerified writes the CAR beside its final name, reads it back and
+// verifies it, and only then moves it into place. The final name only ever
+// holds a verified CAR.
+func writeVerified(carAbs string, id cid.Cid, st *carfile.Store) (carfile.Stats, error) {
+	tmp := carAbs + ".new"
+	defer os.Remove(tmp)
+	if _, err := carfile.WriteCAR(tmp, id, st); err != nil {
+		return carfile.Stats{}, err
+	}
+	stats, err := carfile.VerifyFile(tmp, id)
+	if err != nil {
+		return stats, fmt.Errorf("the written backup failed verification: %w", err)
+	}
+	if err := fsutil.Rename(tmp, carAbs); err != nil {
+		return stats, err
+	}
+	return stats, nil
+}
+
+// ErrSave wraps a failure to save the manifest. Progress that cannot be
+// recorded would be lost, so the run stops.
+var ErrSave = errors.New("cannot save progress to the backup folder")
+
+func (r *runner) update(fn func(m *manifest.Manifest) error) error {
+	if err := r.m.Update(fn); err != nil {
+		return fmt.Errorf("%w: %v", ErrSave, err)
+	}
+	return nil
+}
+
+func carSize(m *manifest.Manifest, rel string) int64 {
+	fi, err := os.Stat(m.AbsPath(rel))
+	if err != nil {
+		return 0
+	}
+	return fi.Size()
+}
+
+func (r *runner) recordOK(c, source, carRel string, st carfile.Stats, attempts []manifest.Attempt, appendAttempts bool) error {
+	return r.update(func(m *manifest.Manifest) error {
+		p := m.Get(c)
+		if appendAttempts && p.Backup != nil {
+			attempts = append(p.Backup.Attempts, attempts...)
+		}
+		now := time.Now().UTC()
+		p.Backup = &manifest.Backup{
+			Status: manifest.BackupOK, Source: source, CAR: carRel,
+			Blocks: st.Blocks, Bytes: st.Bytes, CARSize: carSize(m, carRel),
+			VerifiedAt: now, Attempts: attempts, UpdatedAt: now,
+		}
+		return nil
+	})
+}
+
+func (r *runner) recordExisting(c, carRel string, st carfile.Stats) error {
+	return r.update(func(m *manifest.Manifest) error {
+		p := m.Get(c)
+		now := time.Now().UTC()
+		source := "found in the backup folder"
+		var attempts []manifest.Attempt
+		if p.Backup != nil && p.Backup.Status == manifest.BackupOK && p.Backup.Source != "" {
+			source = p.Backup.Source
+			attempts = p.Backup.Attempts
+		}
+		p.Backup = &manifest.Backup{
+			Status: manifest.BackupOK, Source: source, CAR: carRel,
+			Blocks: st.Blocks, Bytes: st.Bytes, CARSize: carSize(m, carRel),
+			VerifiedAt: now, Attempts: attempts, UpdatedAt: now,
+		}
+		return nil
+	})
+}
+
+func (r *runner) recordFailed(c string, attempts []manifest.Attempt, appendAttempts bool) error {
+	return r.update(func(m *manifest.Manifest) error {
+		p := m.Get(c)
+		if appendAttempts && p.Backup != nil {
+			attempts = append(p.Backup.Attempts, attempts...)
+		}
+		p.Backup = &manifest.Backup{
+			Status: manifest.BackupFailed, Attempts: attempts, UpdatedAt: time.Now().UTC(),
+		}
+		return nil
+	})
+}
+
+// ErrDiskFull wraps the error that stopped a run for lack of disk space.
+var ErrDiskFull = errors.New("the disk is full")
+
+// isDiskFull reports whether err is the system saying the disk has no room.
+// Every further CID would fail the same way, so the run stops instead.
+func isDiskFull(err error) bool {
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		return false
+	}
+	if errno == syscall.ENOSPC {
+		return true
+	}
+	// ERROR_HANDLE_DISK_FULL and ERROR_DISK_FULL.
+	return runtime.GOOS == "windows" && (errno == 39 || errno == 112)
+}
+
+// oneLine flattens an error for the manifest, report and screen. Errors can
+// carry text from remote services, so control characters are removed.
+func oneLine(err error) string {
+	return netutil.Clean(err.Error(), 500)
+}
+
+// breaker tracks a networked source. One that has failed several CIDs in a
+// row is set aside, even if it found some earlier: each miss can cost a
+// minute or more, and the remaining sources produce the same verified
+// blocks for any file. CIDs nothing else could produce get one more try
+// with it at the end.
+type breaker struct {
+	mu        sync.Mutex
+	successes int
+	streak    int
+	aside     bool
+}
+
+func (b *breaker) success() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.successes++
+	b.streak = 0
+}
+
+// failure records a failure and reports whether it set the source aside.
+func (b *breaker) failure(limit int) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.streak++
+	if limit > 0 && !b.aside && b.streak >= limit {
+		b.aside = true
+		return true
+	}
+	return false
+}
+
+func (b *breaker) isSetAside() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.aside
+}
+
+// cleanTmp removes scratch files a crashed run may have left. It removes only
+// names this program creates, and never a finished CAR.
+func cleanTmp(tmpDir, carDir string) {
+	for _, pat := range []string{
+		filepath.Join(tmpDir, "spool-*.tmp"),
+		filepath.Join(tmpDir, "download-*.bin"),
+		filepath.Join(carDir, ".partial-*.car"),
+		filepath.Join(carDir, "*.car.new"),
+	} {
+		matches, _ := filepath.Glob(pat)
+		for _, f := range matches {
+			os.Remove(f)
+		}
+	}
+}
