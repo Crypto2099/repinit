@@ -11,9 +11,10 @@
 # files match a commit anyone can check out. ALLOW_UNTAGGED=1 skips the tag
 # check for a trial build. Set GO to use a particular go binary.
 #
-# The Mac binaries are signed with a Developer ID certificate and the Mac
-# zips are notarized by Apple, using rcodesign and the files that
-# scripts/mac-signing-setup.sh describes, in REPINIT_SIGNING_DIR
+# The Mac binaries are signed with a Developer ID certificate, and the Mac
+# zips are then notarized by Apple through scripts/notarize.sh, using
+# rcodesign and the files that scripts/mac-signing-setup.sh describes, in
+# REPINIT_SIGNING_DIR
 # (default ~/.config/repinit/signing). MAC_UNSIGNED=1 builds them unsigned
 # instead. Signing adds a timestamp, so the Mac files differ from one build
 # to the next; the other files are reproducible.
@@ -187,18 +188,12 @@ if [ -x "$work/$native/repinit" ]; then
 	echo "  $native binary reports version $got"
 fi
 
-# Apple cannot staple a ticket to a bare binary or a zip, so macOS looks
-# the notarization up online the first time the program is opened.
+# notarize.sh submits the Mac zips, waits for Apple, and writes the
+# checksums once both are accepted. If Apple is slow it can be stopped and
+# run again later without rebuilding.
 if [ $sign_mac = 1 ]; then
-	for z in "$out"/*-mac-*.zip; do
-		echo "notarizing $(basename "$z"); Apple usually takes a few minutes"
-		"$RCODESIGN" notary-submit --api-key-file "$notary_key" --wait --max-wait-seconds 1800 "$z" 2>&1 |
-			tee "$work/notary-$(basename "$z").txt"
-		if ! grep -q 'Accepted' "$work/notary-$(basename "$z").txt"; then
-			echo "error: Apple did not accept $(basename "$z")" >&2
-			exit 1
-		fi
-	done
+	echo "built and signed; notarizing next"
+	exec bash "$root/scripts/notarize.sh" "$version"
 fi
 
 (cd "$out" && sha256sum -- * >SHA256SUMS.txt)
