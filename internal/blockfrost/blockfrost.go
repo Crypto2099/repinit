@@ -78,10 +78,30 @@ func sameSiteRedirect(req *http.Request, via []*http.Request) error {
 // ID starts with the network name instead ("mainnet", "preprod", "preview").
 func LooksLikeIPFSProjectID(id string) bool {
 	id = strings.TrimSpace(id)
-	if !strings.HasPrefix(id, "ipfs") || len(id) < 20 {
+	return strings.HasPrefix(id, "ipfs") && looksLikeID(id[len("ipfs"):], len(id))
+}
+
+// LooksLikeProjectID reports whether s has the shape of any Blockfrost
+// project ID, IPFS or Cardano: the network name and 32 letters and digits.
+// It is used to keep an ID pasted at the wrong prompt from being sent
+// anywhere or logged, so it allows a little slack in the length, but not so
+// much that a host name such as ipfsnode01 is refused.
+func LooksLikeProjectID(s string) bool {
+	s = strings.TrimSpace(s)
+	for _, pre := range []string{"ipfs", "mainnet", "preprod", "preview"} {
+		rest := s[min(len(pre), len(s)):]
+		if strings.HasPrefix(s, pre) && len(rest) >= 28 && len(rest) <= 40 && looksLikeID(rest, len(s)) {
+			return true
+		}
+	}
+	return false
+}
+
+func looksLikeID(rest string, total int) bool {
+	if total < 20 {
 		return false
 	}
-	for _, r := range id[4:] {
+	for _, r := range rest {
 		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9') {
 			return false
 		}

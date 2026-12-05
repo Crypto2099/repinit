@@ -28,7 +28,7 @@ type Counts struct {
 	Pinned   int // in state pinned when last listed
 	BackedUp int
 	AtRisk   int // pinned at Blockfrost, tried, not backed up
-	NotFound int // in another state, tried, not found anywhere
+	NotFound int // in another state, tried, not backed up
 	NotTried int // never tried, or the run stopped first
 	Gone     int // seen by an earlier listing, not in the latest
 }
@@ -86,6 +86,65 @@ func Tally(m *manifest.Manifest) Counts {
 	return c
 }
 
+// DestCounts says how many backed-up CIDs are pinned at one destination.
+type DestCounts struct {
+	Dest manifest.Destination
+	// Label names the destination for the user.
+	Label    string
+	BackedUp int // CIDs with a verified backup
+	OK       int // pinned there, read back and verified
+	Failed   int
+	NotTried int
+	// FailedPins lists the failures, in manifest order.
+	FailedPins []*manifest.Pin
+}
+
+// Destinations counts each destination the backups have been pinned at.
+func Destinations(m *manifest.Manifest) []DestCounts {
+	var out []DestCounts
+	m.View(func(m *manifest.Manifest) {
+		nodes := 0
+		for _, d := range m.Destinations {
+			if d.Kind == manifest.KindKubo {
+				nodes++
+			}
+		}
+		for _, d := range m.Destinations {
+			dc := DestCounts{Dest: *d, Label: destLabel(*d, nodes)}
+			for _, p := range m.Pins {
+				if Categorize(p) != CatBackedUp {
+					continue
+				}
+				dc.BackedUp++
+				switch r := p.Restores[d.ID]; {
+				case r != nil && r.Status == manifest.RestoreOK:
+					dc.OK++
+				case r != nil && r.Status == manifest.RestoreFailed:
+					dc.Failed++
+					dc.FailedPins = append(dc.FailedPins, p)
+				default:
+					dc.NotTried++
+				}
+			}
+			out = append(out, dc)
+		}
+	})
+	return out
+}
+
+// destLabel names a destination for the user. One node is "your IPFS
+// node"; several are told apart by the end of their peer IDs.
+func destLabel(d manifest.Destination, nodes int) string {
+	if d.Kind != manifest.KindKubo {
+		return d.ID
+	}
+	if nodes <= 1 {
+		return "your IPFS node"
+	}
+	peer := strings.TrimPrefix(d.ID, manifest.KindKubo+":")
+	return "your IPFS node ending " + peer[max(0, len(peer)-6):]
+}
+
 // Build returns the report text. stopNote, if not empty, explains why the
 // run ended early and when to run again.
 func Build(m *manifest.Manifest, now time.Time, stopNote string) string {
@@ -107,10 +166,16 @@ func Build(m *manifest.Manifest, now time.Time, stopNote string) string {
 		w("  Pinned, but not backed up:    %d (at risk; listed first below)\n", c.AtRisk)
 	}
 	if c.NotFound > 0 {
-		w("  Not pinned, and not found:    %d\n", c.NotFound)
+		w("  Not pinned, not backed up:    %d\n", c.NotFound)
 	}
 	if c.NotTried > 0 {
 		w("  Not tried yet:                %d\n", c.NotTried)
+	}
+	dests := Destinations(m)
+	pinnedSomewhere := false
+	for _, dc := range dests {
+		w("  %-30s%d of %d backed up\n", "Pinned on "+dc.Label+":", dc.OK, dc.BackedUp)
+		pinnedSomewhere = pinnedSomewhere || dc.OK > 0
 	}
 	w("\n")
 	if stopNote != "" {
@@ -142,6 +207,9 @@ func Build(m *manifest.Manifest, now time.Time, stopNote string) string {
 		w("  What you can do:\n")
 		w("  - Run this program again. Public gateways sometimes find content on a\n")
 		w("    later try, and every run retries what is still missing.\n")
+		w("  - When it asks for your project ID, enter it rather than pressing Enter.\n")
+		w("    Until Blockfrost closes, the program can then also rebuild files from\n")
+		w("    Blockfrost's own download.\n")
 		w("  - If you have IPFS Desktop, start it and answer yes when this program asks\n")
 		w("    about an IPFS node. Your node may find content the gateways cannot.\n")
 		w("  - A CID that is a folder cannot be rebuilt from Blockfrost's download. If\n")
@@ -159,10 +227,11 @@ func Build(m *manifest.Manifest, now time.Time, stopNote string) string {
 	}
 
 	if len(notFound) > 0 {
-		w("NOT PINNED AT BLOCKFROST, AND NOT FOUND (%d)\n", len(notFound))
-		w("  Blockfrost lists these, but not as pinned, and none of the places this\n")
-		w("  program tried could find their content. If they matter to you, run the\n")
-		w("  program again later, or check whether you have the original files.\n\n")
+		w("NOT PINNED AT BLOCKFROST, AND NOT BACKED UP (%d)\n", len(notFound))
+		w("  Blockfrost lists these, but not as pinned, and there is no checked copy\n")
+		w("  of them on this computer. The reason for each is below. If they matter to\n")
+		w("  you, run the program again later, or check whether you have the original\n")
+		w("  files.\n\n")
 		attempts(w, notFound)
 	}
 
@@ -175,11 +244,44 @@ func Build(m *manifest.Manifest, now time.Time, stopNote string) string {
 			w("  %s%s\n    file: %s\n    from: %s\n", p.CID, label(p), filepath.FromSlash(p.Backup.CAR), p.Backup.Source)
 		}
 		w("\n")
-		w("  These copies are on this computer only. Marketplaces and wallets still\n")
-		w("  load your files from IPFS, so the content also needs pinning with a\n")
-		w("  service, such as Filebase or Pinata, or on an IPFS node that stays\n")
-		w("  online. This version of the program makes the backup; moving it to a\n")
-		w("  pinning service comes in a later version, and it starts from these files.\n\n")
+		if !pinnedSomewhere {
+			w("  These copies are on this computer only. Marketplaces and wallets still\n")
+			w("  load your files from IPFS, so the content also needs pinning with a\n")
+			w("  service, such as Filebase or Pinata, or on an IPFS node that stays\n")
+			w("  online. This program can pin them on your own IPFS node now; pinning\n")
+			w("  them with a service comes in a later version, and it starts from\n")
+			w("  these files.\n\n")
+		}
+	}
+
+	for _, dc := range dests {
+		w("PINNED ON %s (%d of %d)\n", strings.ToUpper(dc.Label), dc.OK, dc.BackedUp)
+		if dc.Dest.Kind == manifest.KindKubo {
+			w("  Node ID: %s\n", strings.TrimPrefix(dc.Dest.ID, manifest.KindKubo+":"))
+		}
+		if dc.Dest.Address != "" {
+			w("  Last reached at %s on %s.\n", dc.Dest.Address, dc.Dest.LastUsed.Local().Format("2 January 2006 at 15:04"))
+		}
+		w("  Each CID counted here was pinned on the node, then read back from it\n")
+		w("  and checked block by block.\n\n")
+		if dc.NotTried > 0 {
+			w("  Not pinned there yet: %d. Run this program again while the node is\n", dc.NotTried)
+			w("  running to pin them.\n\n")
+		}
+		if dc.Failed > 0 {
+			w("  Could not be pinned there (%d). Run the program again to retry them.\n", dc.Failed)
+			w("  The reason for each is below.\n\n")
+			for _, p := range dc.FailedPins {
+				w("  %s%s\n    %s\n\n", p.CID, label(p), p.Restores[dc.Dest.ID].Error)
+			}
+		}
+		if dc.OK > 0 {
+			w("  Your node keeps these files, but marketplaces and wallets can load them\n")
+			w("  from it only while it is running and can be reached from the internet.\n")
+			w("  To keep them visible when it is not, also pin them with a service such\n")
+			w("  as Filebase or Pinata. That comes in a later version of this program,\n")
+			w("  and it starts from the backup folder. Keep the backup folder either way.\n\n")
+		}
 	}
 	return b.String()
 }

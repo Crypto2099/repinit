@@ -28,8 +28,11 @@ import (
 
 // Options come from command-line flags. Their zero values mean "ask".
 type Options struct {
-	Dir         string
-	Kubo        string // address, or "none"
+	Dir  string
+	Kubo string // address, or "none"
+	// LocalNode is where a node on this computer is looked for when Kubo
+	// is not given. Empty means Kubo's default address.
+	LocalNode   string
 	Gateways    []string
 	Concurrency int
 	Reverify    bool
@@ -39,6 +42,8 @@ type Options struct {
 	// aside.
 	SetAsideAfter int
 	Version       string
+	// Now, if set, replaces the clock, for tests.
+	Now func() time.Time
 }
 
 // LogFileName is the log's name inside the working folder.
@@ -55,12 +60,13 @@ func Run(ctx context.Context, u *UI, opt Options) error {
 	u.Say("Blockfrost is closing its IPFS service on 30 December 2026. After that day,")
 	u.Say("files pinned there may no longer be downloadable. This program:")
 	u.Say("  1. lists every file you pinned with Blockfrost,")
-	u.Say("  2. saves a checked copy of each one on this computer, and")
-	u.Say("  3. tells you, file by file, which are safe and which are still at risk.")
+	u.Say("  2. saves a checked copy of each one on this computer,")
+	u.Say("  3. if you run your own IPFS node, pins the copies on it, and")
+	u.Say("  4. tells you, file by file, which are safe and which are still at risk.")
 	u.Say("It only reads from Blockfrost. It never deletes or changes anything there.")
 
 	// Step 1: the working folder.
-	u.Heading("Step 1 of 4: where to keep the backup")
+	u.Heading("Step 1 of 5: where to keep the backup")
 	dir, err := chooseDir(u, opt.Dir)
 	if err != nil {
 		return err
@@ -91,16 +97,24 @@ func Run(ctx context.Context, u *UI, opt Options) error {
 	}
 
 	// Step 2: the Blockfrost project ID.
-	u.Heading("Step 2 of 4: your Blockfrost IPFS project ID")
+	u.Heading("Step 2 of 5: your Blockfrost IPFS project ID")
 	u.Say("This is the project ID of your Blockfrost IPFS project. It starts with")
 	u.Say("\"ipfs\" and is shown on your Blockfrost dashboard. What you type will not")
 	u.Say("show on screen. It is used only while this program runs and is never saved.")
+	if m.Inventory != nil {
+		u.Say("This folder already has your pin list from %s. To use it", m.Inventory.CompletedAt.Local().Format("2 Jan 2006 15:04"))
+		u.Say("without asking Blockfrost again, press Enter without typing anything.")
+	}
 	bf, sum, err := listPins(ctx, u, m, opt, logger)
 	if err != nil {
 		return err
 	}
 	u.Blank()
-	u.Say("Found %d pins at Blockfrost.", sum.Total)
+	if bf != nil {
+		u.Say("Found %d pins at Blockfrost.", sum.Total)
+	} else {
+		u.Say("The saved list has %d pins.", sum.Total)
+	}
 	u.Say("  %d are in state pinned, %s in total.", sum.Pinned, humanBytes(sum.PinnedBytes))
 	if n := sum.Total - sum.Pinned; n == 1 {
 		u.Say("  1 is in another state (%s). Blockfrost does not list it as pinned, but", describeStates(sum.Other))
@@ -126,26 +140,57 @@ func Run(ctx context.Context, u *UI, opt Options) error {
 		u.Say("be missing from it. Run the program again later to pick up any that were missed.")
 		logger.Warn("inventory unstable")
 	}
-	c := report.Tally(m)
-	if c.BackedUp == c.All && !opt.Reverify {
-		u.Blank()
-		u.Say("Everything there is to back up is already backed up.")
-		return finish(u, m, "", logger)
-	}
-	if err := checkSpace(u, dir, m); err != nil {
-		return err
+	// The files on disk decide, not only the record: a backup file deleted
+	// or changed since it was verified is backed up again.
+	needBackup := backup.Pending(m) > 0 || opt.Reverify
+	if needBackup {
+		if err := checkSpace(u, dir, m); err != nil {
+			return err
+		}
 	}
 
-	// Step 3: an optional local IPFS node.
-	u.Heading("Step 3 of 4: your own IPFS node (optional)")
-	kc, err := chooseKubo(ctx, u, opt.Kubo, logger)
+	// Step 3: an optional IPFS node of the user's own.
+	u.Heading("Step 3 of 5: your own IPFS node (optional)")
+	local := opt.LocalNode
+	if local == "" {
+		local = kubo.DefaultAPI
+	}
+	kc, declined, err := chooseKubo(ctx, u, opt.Kubo, local, logger)
 	if err != nil {
 		return err
 	}
 
 	// Step 4: the backup.
-	u.Heading("Step 4 of 4: backing up")
+	u.Heading("Step 4 of 5: backing up")
 	sources := buildSources(opt, kc, bf)
+	switch {
+	case !needBackup:
+		u.Say("Everything there is to back up is already backed up and checked.")
+	case len(sources) == 0:
+		u.Say("There is nowhere to fetch the remaining files from: no public gateway, no")
+		u.Say("IPFS node, and no Blockfrost project ID. Run the program again and enter")
+		u.Say("the project ID to back them up.")
+		if err := backup.CheckFiles(m); err != nil {
+			u.Say("%v", err)
+			return finish(u, m, stopNote(err, time.Now()), logger)
+		}
+	default:
+		res, err := runBackup(ctx, u, m, opt, sources, logger)
+		if err != nil {
+			return err
+		}
+		if res.Stopped != nil {
+			return finish(u, m, stopNote(res.Stopped, time.Now()), logger)
+		}
+	}
+
+	// Step 5: pinning the backups on the node.
+	u.Heading("Step 5 of 5: pinning on your IPFS node")
+	note := pinOnNode(ctx, u, m, kc, declined, opt, logger)
+	return finish(u, m, note, logger)
+}
+
+func runBackup(ctx context.Context, u *UI, m *manifest.Manifest, opt Options, sources []backup.Source, logger *slog.Logger) (backup.Result, error) {
 	u.Say("Each file is fetched from the first of these places that has it:")
 	for i, s := range sources {
 		u.Say("  %d. %s", i+1, describeSource(s))
@@ -164,16 +209,13 @@ func Run(ctx context.Context, u *UI, opt Options) error {
 		Reverify:      opt.Reverify,
 		OnEvent:       func(e backup.Event) { showEvent(u, e, logger) },
 	})
-	stop()
 	if err != nil {
 		u.Say("The backup could not run: %v", err)
 		logger.Error("backup", "err", err)
-		return err
+		return res, err
 	}
 	logger.Info("backup done", "total", res.Total, "already", res.AlreadyDone, "new", res.BackedUp, "failed", res.Failed, "remaining", res.Remaining)
-
-	note := stopNote(res.Stopped, time.Now())
-	return finish(u, m, note, logger)
+	return res, nil
 }
 
 func finish(u *UI, m *manifest.Manifest, note string, logger *slog.Logger) error {
@@ -187,10 +229,16 @@ func finish(u *UI, m *manifest.Manifest, note string, logger *slog.Logger) error
 		u.Say("are listed first in the report.")
 	}
 	if c.NotFound > 0 {
-		u.Say("Not pinned at Blockfrost, and not found anywhere: %d.", c.NotFound)
+		u.Say("Not pinned at Blockfrost, and not backed up: %d.", c.NotFound)
 	}
 	if c.NotTried > 0 {
 		u.Say("Not tried yet: %d. Run the program again to continue.", c.NotTried)
+	}
+	for _, dc := range report.Destinations(m) {
+		u.Say("Pinned on %s and checked: %d of %d.", dc.Label, dc.OK, dc.BackedUp)
+		if dc.Failed > 0 {
+			u.Say("Could not be pinned there: %d. They are listed in the report.", dc.Failed)
+		}
 	}
 	if note != "" {
 		u.Blank()
@@ -268,12 +316,26 @@ func openLog(dir string) (*slog.Logger, func()) {
 // every pin. If Blockfrost cannot be reached but an earlier run's list
 // exists, the user may continue from that list.
 func listPins(ctx context.Context, u *UI, m *manifest.Manifest, opt Options, logger *slog.Logger) (*blockfrost.Client, inventory.Summary, error) {
-	for tries := 0; ; tries++ {
+	rejected := 0
+	for {
 		id, err := u.Secret("Project ID")
 		if err != nil {
 			return nil, inventory.Summary{}, err
 		}
 		if id == "" {
+			if m.Inventory != nil {
+				skip, err := skipBlockfrost(u, m, opt.now())
+				if err != nil {
+					return nil, inventory.Summary{}, err
+				}
+				if skip {
+					u.Say("Using the list saved on %s.", m.Inventory.CompletedAt.Local().Format("2 Jan 2006 15:04"))
+					logger.Info("inventory skipped, using saved list")
+					return nil, inventory.FromManifest(m), nil
+				}
+				u.Say("Paste the project ID and press Enter.")
+				continue
+			}
 			u.Say("Nothing was entered. Paste the project ID and press Enter.")
 			continue
 		}
@@ -306,11 +368,15 @@ func listPins(ctx context.Context, u *UI, m *manifest.Manifest, opt Options, log
 		switch {
 		case errors.As(err, &auth):
 			u.Say("Blockfrost did not accept that project ID (%s).", strings.TrimPrefix(err.Error(), "Blockfrost rejected the project ID: "))
-			if tries >= 2 {
+			if rejected++; rejected >= 3 {
 				u.Say("Check the ID on your Blockfrost dashboard and run the program again.")
 				return nil, inventory.Summary{}, err
 			}
-			u.Say("Please try again.")
+			if m.Inventory != nil {
+				u.Say("Please try again, or press Enter without typing anything to use the saved list.")
+			} else {
+				u.Say("Please try again.")
+			}
 			continue
 		case errors.As(err, &quota):
 			u.Say("%s", stopNote(err, time.Now()))
@@ -333,6 +399,38 @@ func listPins(ctx context.Context, u *UI, m *manifest.Manifest, opt Options, log
 	}
 }
 
+func (o Options) now() time.Time {
+	if o.Now != nil {
+		return o.Now()
+	}
+	return time.Now()
+}
+
+// skipBlockfrost decides whether to go on with the saved list when the user
+// gives no project ID. With everything backed up nothing is lost. Otherwise
+// the files still missing can no longer be rebuilt from Blockfrost's
+// download, so while Blockfrost may still be open the user is asked first.
+func skipBlockfrost(u *UI, m *manifest.Manifest, now time.Time) (bool, error) {
+	n := backup.Pending(m)
+	if n == 0 {
+		return true, nil
+	}
+	if n == 1 {
+		u.Say("1 file in the saved list is not backed up yet.")
+	} else {
+		u.Say("%d files in the saved list are not backed up yet.", n)
+	}
+	if !now.Before(report.Deadline.AddDate(0, 0, 1)) {
+		u.Say("Blockfrost has closed, so they can only come from public gateways or your")
+		u.Say("IPFS node.")
+		return true, nil
+	}
+	u.Say("Without the project ID, they can only come from public gateways or your IPFS")
+	u.Say("node: this program cannot download them from Blockfrost. Until Blockfrost")
+	u.Say("closes, enter the ID to give them every chance.")
+	return u.YesNo("Continue without Blockfrost?", false)
+}
+
 // checkSpace compares free space with what the remaining backups need: the
 // listed sizes of pins not yet backed up, plus room for the largest one's
 // temporary copies.
@@ -340,7 +438,7 @@ func checkSpace(u *UI, dir string, m *manifest.Manifest) error {
 	var total, largest int64
 	m.View(func(m *manifest.Manifest) {
 		for _, p := range m.Pins {
-			if report.Categorize(p) != report.CatBackedUp {
+			if !backup.Done(m, p) {
 				total += p.Size
 				largest = max(largest, p.Size)
 			}
@@ -372,34 +470,64 @@ func checkSpace(u *UI, dir string, m *manifest.Manifest) error {
 	return nil
 }
 
-func chooseKubo(ctx context.Context, u *UI, given string, logger *slog.Logger) (*kubo.Client, error) {
+// chooseKubo connects to the user's node, if they have one. declined is set
+// when a node was found on this computer and the user chose not to use it.
+func chooseKubo(ctx context.Context, u *UI, given, local string, logger *slog.Logger) (kc *kubo.Client, declined bool, err error) {
 	if strings.EqualFold(given, "none") {
 		u.Say("Not using an IPFS node.")
-		return nil, nil
+		return nil, false, nil
 	}
 	addr := given
 	if addr == "" {
-		u.Say("If you run IPFS Desktop, or another IPFS node (Kubo), this program can ask")
-		u.Say("it to find your files on the IPFS network. The node also keeps a copy of")
-		u.Say("everything it finds. This is optional: say no if you are not sure.")
-		yes, err := u.YesNo("Use an IPFS node?", false)
-		if err != nil || !yes {
-			return nil, err
-		}
-		u.Say("IPFS Desktop's address is usually the one shown. For a node on another")
-		u.Say("machine, type its address, such as 192.168.1.20:5001.")
-		addr, err = u.Ask("Node API address", kubo.DefaultAPI)
-		if err != nil {
-			return nil, err
+		u.Say("If you run your own IPFS node (Kubo, or IPFS Desktop, which runs Kubo), this")
+		u.Say("program can use it twice: to search the IPFS network for files the public")
+		u.Say("gateways cannot find, and, after the backup, to pin your files on it.")
+		if v, found := detectNode(ctx, local); found {
+			if v != "" {
+				u.Say("Found an IPFS node on this computer (Kubo %s).", v)
+			} else {
+				u.Say("Found an IPFS node on this computer.")
+			}
+			yes, err := u.YesNo("Use it?", true)
+			if err != nil {
+				return nil, false, err
+			}
+			if !yes {
+				u.Say("Not using an IPFS node.")
+				return nil, true, nil
+			}
+			addr = local
+		} else {
+			u.Say("No IPFS node is running on this computer. This is optional: say no if you")
+			u.Say("do not run one. The last step says how to set one up.")
+			yes, err := u.YesNo("Use an IPFS node on another machine?", false)
+			if err != nil || !yes {
+				return nil, false, err
+			}
+			u.Say("Type its API address, such as 192.168.1.20:5001.")
+			addr, err = u.Ask("Node API address", "")
+			if err != nil {
+				return nil, false, err
+			}
 		}
 	}
 	for tries := 0; tries < 3; tries++ {
+		// A project ID still on the clipboard, pasted here, would otherwise
+		// be looked up as a host name and written to the log.
+		if blockfrost.LooksLikeProjectID(addr) {
+			u.Say("That looks like a Blockfrost project ID, not a node address, so it was not")
+			u.Say("used. Type the node's API address, such as 192.168.1.20:5001.")
+			if addr, err = u.Ask("Node API address", ""); err != nil {
+				return nil, false, err
+			}
+			continue
+		}
 		kc, err := kubo.New(addr)
 		if err != nil {
 			u.Say("%v", err)
 			addr, err = u.Ask("Node API address", kubo.DefaultAPI)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			continue
 		}
@@ -410,7 +538,7 @@ func chooseKubo(ctx context.Context, u *UI, given string, logger *slog.Logger) (
 		if errors.As(err, &ke) && ke.Status == 401 {
 			pw, perr := u.Secret("This node needs an API password. Password")
 			if perr != nil {
-				return nil, perr
+				return nil, false, perr
 			}
 			kc.Auth = pw
 			vctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -420,22 +548,39 @@ func chooseKubo(ctx context.Context, u *UI, given string, logger *slog.Logger) (
 		if err == nil {
 			u.Say("Connected to IPFS node at %s (Kubo %s).", kc.Base, v)
 			logger.Info("kubo", "base", kc.Base, "version", v)
-			return kc, nil
+			return kc, false, nil
 		}
 		logger.Warn("kubo", "base", kc.Base, "err", err)
 		u.Say("Could not use the IPFS node at %s: %v", kc.Base, err)
 		retry, yerr := u.YesNo("Try a different address?", false)
 		if yerr != nil || !retry {
 			u.Say("Continuing without an IPFS node.")
-			return nil, yerr
+			return nil, false, yerr
 		}
 		addr, err = u.Ask("Node API address", kubo.DefaultAPI)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 	u.Say("Continuing without an IPFS node.")
-	return nil, nil
+	return nil, false, nil
+}
+
+// detectNode reports whether a Kubo node answers at addr, with its version
+// if it gave one. A node that asks for a password counts.
+func detectNode(ctx context.Context, addr string) (string, bool) {
+	kc, err := kubo.New(addr)
+	if err != nil {
+		return "", false
+	}
+	vctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	v, err := kc.Version(vctx)
+	var ke *kubo.Error
+	if errors.As(err, &ke) && ke.Status == 401 {
+		return "", true
+	}
+	return v, err == nil
 }
 
 func buildSources(opt Options, kc *kubo.Client, bf *blockfrost.Client) []backup.Source {
@@ -450,7 +595,10 @@ func buildSources(opt Options, kc *kubo.Client, bf *blockfrost.Client) []backup.
 	if kc != nil {
 		out = append(out, backup.KuboSource{K: kc})
 	}
-	return append(out, backup.RebuildSource{BF: bf})
+	if bf != nil {
+		out = append(out, backup.RebuildSource{BF: bf})
+	}
+	return out
 }
 
 func describeSource(s backup.Source) string {

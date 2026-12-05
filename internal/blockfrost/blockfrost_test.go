@@ -194,3 +194,19 @@ func TestRedirectOffSiteIsRefused(t *testing.T) {
 		t.Fatal("the project ID reached another host")
 	}
 }
+
+func TestLooksLikeProjectID(t *testing.T) {
+	for s, want := range map[string]bool{
+		"ipfsSECRETsecretSECRETsecret01234567":     true,
+		"mainnetSECRETsecretSECRETsecret01234567":  true,
+		" preprodAbCdEfGhIjKlMnOpQrStUvWxYz012345": true,
+		"ipfsnodehomeserver01":                     false,
+		"192.168.1.20:5001":                        false,
+		"http://ipfsnode.local:5001":               false,
+		"ipfs":                                     false,
+	} {
+		if got := LooksLikeProjectID(s); got != want {
+			t.Errorf("LooksLikeProjectID(%q) = %v", s, got)
+		}
+	}
+}

@@ -23,7 +23,9 @@ const FileName = "manifest.json"
 // CARDir is the folder inside the working folder that holds the backups.
 const CARDir = "cars"
 
-const currentVersion = 1
+// currentVersion 2 added the restore records. A version 1 program would
+// drop them when it saved, so it must refuse a version 2 file.
+const currentVersion = 2
 
 // Manifest is the whole record. Its methods are safe for concurrent use;
 // read or change pins only inside Update or View.
@@ -32,7 +34,9 @@ type Manifest struct {
 	CreatedAt time.Time  `json:"created_at"`
 	UpdatedAt time.Time  `json:"updated_at"`
 	Inventory *Inventory `json:"inventory,omitempty"`
-	Pins      []*Pin     `json:"pins"`
+	// Destinations are the places the backups have been pinned.
+	Destinations []*Destination `json:"destinations,omitempty"`
+	Pins         []*Pin         `json:"pins"`
 
 	mu    sync.Mutex
 	dir   string
@@ -57,6 +61,41 @@ type Pin struct {
 	// Gone is set when a later listing no longer included this CID.
 	Gone   bool    `json:"gone,omitempty"`
 	Backup *Backup `json:"backup,omitempty"`
+	// Restores records, by destination ID, the outcome of pinning this
+	// CID's backup there.
+	Restores map[string]*Restore `json:"restores,omitempty"`
+}
+
+// Destination kinds.
+const KindKubo = "kubo"
+
+// Destination is somewhere the backups are pinned. It holds no credentials.
+type Destination struct {
+	// ID is stable across runs: for a Kubo node, "kubo:" and its peer ID,
+	// so the same node reached at a new address is still the same place.
+	ID   string `json:"id"`
+	Kind string `json:"kind"`
+	// Address is where it was last reached, such as a node's API URL.
+	Address   string    `json:"address,omitempty"`
+	FirstUsed time.Time `json:"first_used"`
+	LastUsed  time.Time `json:"last_used"`
+}
+
+// Restore statuses.
+const (
+	RestoreOK     = "ok"
+	RestoreFailed = "failed"
+)
+
+// Restore is the outcome of pinning one CID at one destination. Status is
+// ok only once the destination reported the pin and the content was read
+// back from it and verified.
+type Restore struct {
+	Status     string    `json:"status"`
+	Error      string    `json:"error,omitempty"`
+	Blocks     int       `json:"blocks,omitempty"`
+	VerifiedAt time.Time `json:"verified_at,omitzero"`
+	UpdatedAt  time.Time `json:"updated_at"`
 }
 
 // Backup statuses.
@@ -159,6 +198,31 @@ func (m *Manifest) View(fn func(m *Manifest)) {
 // Get returns the pin for a CID, or nil. Call only inside Update or View.
 func (m *Manifest) Get(c string) *Pin { return m.byCID[c] }
 
+// Destination returns the destination with the given ID, or nil. Call only
+// inside Update or View.
+func (m *Manifest) Destination(id string) *Destination {
+	for _, d := range m.Destinations {
+		if d.ID == id {
+			return d
+		}
+	}
+	return nil
+}
+
+// UseDestination records that d is being used now, adding it if it is new.
+// Call only inside Update.
+func (m *Manifest) UseDestination(id, kind, address string) *Destination {
+	now := time.Now().UTC()
+	d := m.Destination(id)
+	if d == nil {
+		d = &Destination{ID: id, Kind: kind, FirstUsed: now}
+		m.Destinations = append(m.Destinations, d)
+	}
+	d.Address = address
+	d.LastUsed = now
+	return d
+}
+
 // Add appends a new pin. Call only inside Update.
 func (m *Manifest) Add(p *Pin) {
 	m.Pins = append(m.Pins, p)
@@ -169,6 +233,7 @@ func (m *Manifest) Add(p *Pin) {
 // synced and then renamed over the old one, so a crash leaves either the old
 // or the new version, never a mix.
 func (m *Manifest) saveLocked() error {
+	m.Version = currentVersion
 	m.UpdatedAt = time.Now().UTC()
 	b, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {

@@ -1,6 +1,6 @@
 // Command repinit backs up the files a user pinned with Blockfrost's IPFS
 // service, as verified CAR files on their own disk, before the service
-// closes.
+// closes, and pins the backups on the user's own IPFS node.
 package main
 
 import (
@@ -20,10 +20,10 @@ var version = "dev"
 func main() {
 	var (
 		dir         = flag.String("dir", "", "backup folder (asked if not given)")
-		kuboAddr    = flag.String("kubo", "", `IPFS node API address, or "none" (asked if not given)`)
+		kuboAddr    = flag.String("kubo", "", `IPFS node API address, or "none" (looked for and asked if not given)`)
 		gateways    = flag.String("gateways", "", `comma-separated trustless gateway URLs, or "none"`)
 		concurrency = flag.Int("concurrency", 4, "how many files to work on at once")
-		reverify    = flag.Bool("reverify", false, "re-check every existing backup and redo any that fail")
+		reverify    = flag.Bool("reverify", false, "re-check every existing backup and redo any that fail, and pin and check every file on the node again")
 		noWait      = flag.Bool("no-wait", false, "do not wait for Enter before closing")
 		showVersion = flag.Bool("version", false, "print the version and exit")
 	)

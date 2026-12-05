@@ -65,7 +65,7 @@ func (s KuboSource) Fetch(ctx context.Context, c cid.Cid, tmpDir string, limit i
 	if err := s.K.PinAdd(ctx, c.String()); err != nil {
 		return nil, "", err
 	}
-	body, err := s.K.DagExport(ctx, c.String())
+	body, err := s.K.DagExport(ctx, c.String(), false)
 	if err != nil {
 		return nil, "", err
 	}

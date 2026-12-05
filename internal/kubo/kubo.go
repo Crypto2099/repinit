@@ -95,6 +95,10 @@ func authHeader(secret string) string {
 	return "Bearer " + secret
 }
 
+// ErrUnreachable wraps a failure to connect to the node at all. Every
+// further call would fail the same way.
+var ErrUnreachable = errors.New("cannot reach the IPFS node")
+
 // Error is an unsuccessful RPC response.
 type Error struct {
 	Status  int
@@ -116,6 +120,13 @@ func (e *Error) Error() string {
 
 func (c *Client) post(ctx context.Context, cmd string, q url.Values, body io.Reader, contentType string) (*http.Response, *netutil.IdleTimeout, error) {
 	ctx, idle := netutil.WithIdleTimeout(ctx, c.Idle)
+	return c.postIdle(ctx, idle, cmd, q, body, contentType)
+}
+
+// postIdle is post with an idle timeout the caller made, so that progress
+// the caller sees, such as an upload, can restart it. ctx must be the one
+// WithIdleTimeout returned with idle.
+func (c *Client) postIdle(ctx context.Context, idle *netutil.IdleTimeout, cmd string, q url.Values, body io.Reader, contentType string) (*http.Response, *netutil.IdleTimeout, error) {
 	u := c.Base + "/api/v0/" + cmd
 	if len(q) > 0 {
 		u += "?" + q.Encode()
@@ -141,7 +152,7 @@ func (c *Client) post(ctx context.Context, cmd string, q url.Values, body io.Rea
 		if idle.Fired() {
 			return nil, nil, fmt.Errorf("the IPFS node did not answer within %s", c.Idle)
 		}
-		return nil, nil, fmt.Errorf("cannot reach the IPFS node at %s: %w", c.Base, err)
+		return nil, nil, fmt.Errorf("%w at %s: %w", ErrUnreachable, c.Base, err)
 	}
 	if resp.StatusCode != http.StatusOK {
 		defer resp.Body.Close()
@@ -169,6 +180,50 @@ func (c *Client) Version(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("unexpected answer from the IPFS node: %w", err)
 	}
 	return v.Version, nil
+}
+
+// ID returns the node's peer ID, which stays the same when the node is
+// reached at another address.
+func (c *Client) ID(ctx context.Context) (string, error) {
+	resp, idle, err := c.post(ctx, "id", nil, nil, "")
+	if err != nil {
+		return "", err
+	}
+	defer idle.Stop()
+	defer resp.Body.Close()
+	var v struct{ ID string }
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&v); err != nil || v.ID == "" {
+		return "", fmt.Errorf("unexpected answer from the IPFS node to id: %v", err)
+	}
+	return v.ID, nil
+}
+
+// PinCheck reports whether cid is pinned recursively. A CID that is not
+// pinned is not an error: Kubo answers HTTP 500 with "is not pinned".
+func (c *Client) PinCheck(ctx context.Context, cid string) (bool, error) {
+	q := url.Values{"arg": {cid}, "type": {"recursive"}}
+	resp, idle, err := c.post(ctx, "pin/ls", q, nil, "")
+	if err != nil {
+		var ke *Error
+		if errors.As(err, &ke) && strings.Contains(ke.Message, "is not pinned") {
+			return false, nil
+		}
+		return false, err
+	}
+	defer idle.Stop()
+	defer resp.Body.Close()
+	var v struct {
+		Keys map[string]struct{ Type string }
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&v); err != nil {
+		return false, fmt.Errorf("unexpected answer from the IPFS node to pin/ls: %w", err)
+	}
+	for _, k := range v.Keys {
+		if k.Type == "recursive" {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // PinAdd pins a CID recursively, fetching its blocks over the network if the
@@ -227,8 +282,15 @@ func (c *Client) PinAdd(ctx context.Context, cid string) error {
 // DagExport streams the DAG under cid as a CAR. The caller closes the body
 // and must verify what it reads: a failure partway through shows up only as
 // a short stream.
-func (c *Client) DagExport(ctx context.Context, cid string) (io.ReadCloser, error) {
+//
+// With local set, the node uses only blocks it already holds and fails at
+// once on a missing one instead of searching the network, so a complete
+// export proves the node itself has the content.
+func (c *Client) DagExport(ctx context.Context, cid string, local bool) (io.ReadCloser, error) {
 	q := url.Values{"arg": {cid}, "progress": {"false"}}
+	if local {
+		q.Set("offline", "true")
+	}
 	resp, idle, err := c.post(ctx, "dag/export", q, nil, "")
 	if err != nil {
 		return nil, err
@@ -254,18 +316,23 @@ type ImportedRoot struct {
 }
 
 // DagImport uploads a CAR and pins its roots.
+//
+// Kubo answers only once the whole upload is in, so the idle clock is
+// restarted by the upload itself: a large CAR going slowly to a node on
+// another machine is progress, not a stall.
 func (c *Client) DagImport(ctx context.Context, carPath string) ([]ImportedRoot, error) {
 	f, err := os.Open(carPath)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	ctx, idle := netutil.WithIdleTimeout(ctx, c.Idle)
 	pr, pw := io.Pipe()
 	mw := multipart.NewWriter(pw)
 	go func() {
 		part, err := mw.CreateFormFile("file", filepath.Base(carPath))
 		if err == nil {
-			_, err = io.Copy(part, f)
+			_, err = io.Copy(part, idle.Reader(f))
 		}
 		if err == nil {
 			err = mw.Close()
@@ -273,7 +340,7 @@ func (c *Client) DagImport(ctx context.Context, carPath string) ([]ImportedRoot,
 		pw.CloseWithError(err)
 	}()
 	q := url.Values{"pin-roots": {"true"}}
-	resp, idle, err := c.post(ctx, "dag/import", q, pr, mw.FormDataContentType())
+	resp, idle, err := c.postIdle(ctx, idle, "dag/import", q, pr, mw.FormDataContentType())
 	if err != nil {
 		pr.CloseWithError(err)
 		return nil, err

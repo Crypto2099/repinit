@@ -12,10 +12,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/ipfs/go-cid"
@@ -104,11 +102,9 @@ func Run(ctx context.Context, m *manifest.Manifest, cfg Config) (Result, error) 
 	m.View(func(m *manifest.Manifest) {
 		for _, p := range m.Pins {
 			res.Total++
-			if p.Backup != nil && p.Backup.Status == manifest.BackupOK && !cfg.Reverify {
-				if fi, err := os.Stat(m.AbsPath(p.Backup.CAR)); err == nil && fi.Size() == p.Backup.CARSize {
-					res.AlreadyDone++
-					continue
-				}
+			if !cfg.Reverify && Done(m, p) {
+				res.AlreadyDone++
+				continue
 			}
 			if p.State == "pinned" {
 				pinned = append(pinned, p.CID)
@@ -166,6 +162,75 @@ func Run(ctx context.Context, m *manifest.Manifest, cfg Config) (Result, error) 
 		}
 	})
 	return res, nil
+}
+
+// Done reports whether p has a backup that a run can trust without reading
+// it: recorded as verified, and on disk at the size recorded. Call inside
+// View or Update.
+func Done(m *manifest.Manifest, p *manifest.Pin) bool {
+	if p.Backup == nil || p.Backup.Status != manifest.BackupOK {
+		return false
+	}
+	fi, err := os.Stat(m.AbsPath(p.Backup.CAR))
+	return err == nil && fi.Size() == p.Backup.CARSize
+}
+
+// Pending counts the CIDs a run would work on: those without a backup, and
+// those whose backup file is missing or has changed size since it was
+// verified.
+func Pending(m *manifest.Manifest) int {
+	n := 0
+	m.View(func(m *manifest.Manifest) {
+		for _, p := range m.Pins {
+			if !Done(m, p) {
+				n++
+			}
+		}
+	})
+	return n
+}
+
+// CheckFiles re-reads every backup file that is missing or has changed size
+// since it was verified, for when no backup can run. A file that still
+// verifies is kept with its record updated; one that does not is recorded
+// as failed, so the report no longer counts it as safe. It never deletes
+// or changes a file.
+func CheckFiles(m *manifest.Manifest) error {
+	var suspect []*manifest.Pin
+	m.View(func(m *manifest.Manifest) {
+		for _, p := range m.Pins {
+			if p.Backup != nil && p.Backup.Status == manifest.BackupOK && !Done(m, p) {
+				suspect = append(suspect, p)
+			}
+		}
+	})
+	for _, p := range suspect {
+		rel := manifest.CARPath(p.CID)
+		var st carfile.Stats
+		id, err := cid.Decode(p.CID)
+		if err == nil {
+			st, err = carfile.VerifyFile(m.AbsPath(rel), id)
+		}
+		uerr := m.Update(func(m *manifest.Manifest) error {
+			now := time.Now().UTC()
+			if err == nil {
+				b := *p.Backup
+				b.CAR, b.Blocks, b.Bytes, b.CARSize, b.VerifiedAt, b.UpdatedAt = rel, st.Blocks, st.Bytes, carSize(m, rel), now, now
+				p.Backup = &b
+				return nil
+			}
+			p.Backup = &manifest.Backup{
+				Status:    manifest.BackupFailed,
+				Attempts:  []manifest.Attempt{{Source: "check of the backup file", Error: oneLine(err)}},
+				UpdatedAt: now,
+			}
+			return nil
+		})
+		if uerr != nil {
+			return fmt.Errorf("%w: %v", ErrSave, uerr)
+		}
+	}
+	return nil
 }
 
 // sizeLimit is the most a source may send for a pin of the listed size:
@@ -437,21 +502,9 @@ func (r *runner) recordFailed(c string, attempts []manifest.Attempt, appendAttem
 }
 
 // ErrDiskFull wraps the error that stopped a run for lack of disk space.
-var ErrDiskFull = errors.New("the disk is full")
+var ErrDiskFull = fsutil.ErrDiskFull
 
-// isDiskFull reports whether err is the system saying the disk has no room.
-// Every further CID would fail the same way, so the run stops instead.
-func isDiskFull(err error) bool {
-	var errno syscall.Errno
-	if !errors.As(err, &errno) {
-		return false
-	}
-	if errno == syscall.ENOSPC {
-		return true
-	}
-	// ERROR_HANDLE_DISK_FULL and ERROR_DISK_FULL.
-	return runtime.GOOS == "windows" && (errno == 39 || errno == 112)
-}
+func isDiskFull(err error) bool { return fsutil.IsDiskFull(err) }
 
 // oneLine flattens an error for the manifest, report and screen. Errors can
 // carry text from remote services, so control characters are removed.

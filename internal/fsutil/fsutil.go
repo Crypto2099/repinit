@@ -2,8 +2,10 @@
 package fsutil
 
 import (
+	"errors"
 	"os"
 	"runtime"
+	"syscall"
 	"time"
 )
 
@@ -22,4 +24,21 @@ func Rename(oldpath, newpath string) error {
 		}
 	}
 	return err
+}
+
+// ErrDiskFull wraps the error that stopped a run for lack of disk space.
+var ErrDiskFull = errors.New("the disk is full")
+
+// IsDiskFull reports whether err is the system saying the disk has no room.
+// Every further write would fail the same way, so a run stops instead.
+func IsDiskFull(err error) bool {
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		return false
+	}
+	if errno == syscall.ENOSPC {
+		return true
+	}
+	// ERROR_HANDLE_DISK_FULL and ERROR_DISK_FULL.
+	return runtime.GOOS == "windows" && (errno == 39 || errno == 112)
 }
