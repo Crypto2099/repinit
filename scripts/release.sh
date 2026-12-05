@@ -16,8 +16,10 @@
 # rcodesign and the files that scripts/mac-signing-setup.sh describes, in
 # REPINIT_SIGNING_DIR
 # (default ~/.config/repinit/signing). MAC_UNSIGNED=1 builds them unsigned
-# instead. Signing adds a timestamp, so the Mac files differ from one build
-# to the next; the other files are reproducible.
+# instead. The Windows binary is signed through Microsoft Artifact Signing by
+# scripts/sign-windows.sh; WINDOWS_UNSIGNED=1 skips that. Signing adds a
+# timestamp, so the Mac and Windows files differ from one build to the
+# next; the Linux files are reproducible.
 set -euo pipefail
 
 version=${1:?usage: scripts/release.sh VERSION (for example 0.1.1)}
@@ -40,6 +42,8 @@ notary_key=$signing/app-store-connect-api-key.json
 mac_id=com.github.crypto2099.repinit
 sign_mac=1
 [ "${MAC_UNSIGNED:-}" = 1 ] && sign_mac=0
+sign_win=1
+[ "${WINDOWS_UNSIGNED:-}" = 1 ] && sign_win=0
 
 if [ -n "$(git status --porcelain)" ]; then
 	echo "error: the working tree has uncommitted changes; commit them first" >&2
@@ -68,6 +72,23 @@ if [ $sign_mac = 1 ]; then
 	fi
 else
 	echo "warning: MAC_UNSIGNED=1, so the Mac files are not signed or notarized"
+fi
+
+if [ $sign_win = 1 ]; then
+	# sign-windows.sh checks everything again; this stops the run before
+	# anything is built.
+	for f in "${JSIGN_JAR:-$HOME/.local/share/jsign/jsign-7.6.jar}" "$signing/azure-signing.env"; do
+		if [ ! -r "$f" ]; then
+			echo "error: $f is missing; see scripts/windows-signing-setup.sh, or set WINDOWS_UNSIGNED=1" >&2
+			exit 1
+		fi
+	done
+	if ! az account get-access-token --resource https://codesigning.azure.net --query expiresOn -o tsv >/dev/null 2>&1; then
+		echo "error: no Azure sign-in; run: az login --use-device-code (or set WINDOWS_UNSIGNED=1)" >&2
+		exit 1
+	fi
+else
+	echo "warning: WINDOWS_UNSIGNED=1, so the Windows file is not signed"
 fi
 
 commit=$(git rev-parse HEAD)
@@ -107,6 +128,9 @@ if [ $sign_mac = 1 ]; then
 			--pem-file "$mac_key" --certificate-der-file "$mac_cert" \
 			"$work/darwin-$arch/repinit"
 	done
+fi
+if [ $sign_win = 1 ]; then
+	bash "$root/scripts/sign-windows.sh" "$version"
 fi
 
 # The binaries include the Go runtime and every module listed below, so

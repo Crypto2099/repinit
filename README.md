@@ -34,16 +34,16 @@ Get the file for your computer from the [latest release](https://github.com/cryp
 
 To check which Mac you have, open the Apple menu and choose About This Mac. If it lists a **Chip** such as Apple M1, use the Apple chip file. If it lists a **Processor** made by Intel, use the Intel file.
 
-The Mac version is signed with a Developer ID certificate and notarized by Apple. The Windows version is not signed with a Microsoft developer certificate, so Windows warns you the first time you open it, and the Windows steps below get past that warning.
+The Mac and Windows versions are signed. The Mac version is signed with a Developer ID certificate and notarized by Apple. The Windows version is signed through Microsoft's Artifact Signing, with Adam Dean as the publisher. Windows can still warn about a new program until enough people have downloaded it, and the Windows steps below get past that warning.
 
 ### Windows
 
 1. Download the `.exe` file. If your browser warns that the file is not commonly downloaded, choose to keep it.
 2. Double-click the file in your Downloads folder.
-3. If a blue window says **Windows protected your PC**, click **More info**, then **Run anyway**.
+3. If a blue window says **Windows protected your PC**, click **More info**. Check that the publisher is Adam Dean, then click **Run anyway**.
 4. A black window opens and the program starts asking questions. When it has finished, it waits for you to press Enter before the window closes.
 
-If Windows says Smart App Control blocked the program, there is no way to allow only this program. Smart App Control can be turned off in the Windows Security app. Before you turn it off, read Microsoft's [Smart App Control questions](https://support.microsoft.com/en-us/topic/what-is-smart-app-control-285ea03d-fa88-4d56-882e-6698afdb7003), which explain when it can be turned back on.
+Because the file is signed, Smart App Control, which blocks unsigned programs, should let it run on computers where it is turned on.
 
 ### Mac
 

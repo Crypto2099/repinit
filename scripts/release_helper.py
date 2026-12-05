@@ -10,6 +10,11 @@ pack OUTPUT FOLDER NAME=PATH...
 has-signature PATH
     Exits non-zero unless PATH is a 64-bit Mach-O file with a code
     signature load command.
+
+authenticode PATH OUT
+    Exits non-zero unless PATH is a Windows PE file carrying an Authenticode
+    signature, and writes that signature's PKCS#7 data to OUT so openssl
+    can show who signed it.
 """
 
 import gzip
@@ -78,11 +83,36 @@ def has_signature(path):
     sys.exit(f"{path}: no code signature; macOS on Apple silicon will not run it")
 
 
+def authenticode(path, out):
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[:2] != b"MZ":
+        sys.exit(f"{path}: not a Windows executable")
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    if data[pe : pe + 4] != b"PE\0\0":
+        sys.exit(f"{path}: no PE header")
+    optional = pe + 24
+    magic = struct.unpack_from("<H", data, optional)[0]
+    directories = optional + (112 if magic == 0x20B else 96)
+    # Data directory 4 is the certificate table; its address is a file offset.
+    offset, size = struct.unpack_from("<II", data, directories + 4 * 8)
+    if size == 0:
+        sys.exit(f"{path}: no Authenticode signature")
+    length, _, kind = struct.unpack_from("<IHH", data, offset)
+    if kind != 2:  # WIN_CERT_TYPE_PKCS_SIGNED_DATA
+        sys.exit(f"{path}: certificate table holds type {kind}, not a PKCS#7 signature")
+    with open(out, "wb") as f:
+        f.write(data[offset + 8 : offset + length])
+    print(f"  {path}: has an Authenticode signature")
+
+
 def main():
     if len(sys.argv) >= 4 and sys.argv[1] == "pack":
         pack(sys.argv[2], sys.argv[3], sys.argv[4:])
     elif len(sys.argv) == 3 and sys.argv[1] == "has-signature":
         has_signature(sys.argv[2])
+    elif len(sys.argv) == 4 and sys.argv[1] == "authenticode":
+        authenticode(sys.argv[2], sys.argv[3])
     else:
         sys.exit(__doc__)
 
