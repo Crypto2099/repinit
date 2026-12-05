@@ -384,10 +384,13 @@ func (c *Client) DagImport(ctx context.Context, carPath string) ([]ImportedRoot,
 	ctx, idle := netutil.WithIdleTimeout(ctx, c.Idle)
 	pr, pw := io.Pipe()
 	mw := multipart.NewWriter(pw)
+	// The reader is made here, not in the goroutine, which would otherwise
+	// read idle while postIdle's answer is assigned to it.
+	upload := idle.Reader(f)
 	go func() {
 		part, err := mw.CreateFormFile("file", filepath.Base(carPath))
 		if err == nil {
-			_, err = io.Copy(part, idle.Reader(f))
+			_, err = io.Copy(part, upload)
 		}
 		if err == nil {
 			err = mw.Close()
