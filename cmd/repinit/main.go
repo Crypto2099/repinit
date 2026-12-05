@@ -1,6 +1,7 @@
 // Command repinit backs up the files a user pinned with Blockfrost's IPFS
 // service, as verified CAR files on their own disk, before the service
-// closes, and pins the backups on the user's own IPFS node.
+// closes, and pins the backups on Filebase, on the user's own IPFS node, or
+// both.
 package main
 
 import (
@@ -21,9 +22,10 @@ func main() {
 	var (
 		dir         = flag.String("dir", "", "backup folder (asked if not given)")
 		kuboAddr    = flag.String("kubo", "", `IPFS node API address, or "none" (looked for and asked if not given)`)
+		filebase    = flag.String("filebase", "", `"none" to skip pinning on Filebase (asked if not given)`)
 		gateways    = flag.String("gateways", "", `comma-separated trustless gateway URLs, or "none"`)
 		concurrency = flag.Int("concurrency", 4, "how many files to work on at once")
-		reverify    = flag.Bool("reverify", false, "re-check every existing backup and redo any that fail, and pin and check every file on the node again")
+		reverify    = flag.Bool("reverify", false, "re-check every existing backup and redo any that fail, and pin and check every file again where it is pinned")
 		noWait      = flag.Bool("no-wait", false, "do not wait for Enter before closing")
 		showVersion = flag.Bool("version", false, "print the version and exit")
 	)
@@ -32,10 +34,18 @@ func main() {
 		fmt.Println(version)
 		return
 	}
+	// The token is never a flag, so "none" is the only value -filebase
+	// takes. Anything else would otherwise be ignored without a word.
+	if *filebase != "" && !strings.EqualFold(strings.TrimSpace(*filebase), "none") {
+		fmt.Fprintln(os.Stderr, `-filebase takes only "none". The Filebase token is asked for, never given as an option.`)
+		os.Exit(2)
+	}
 
 	opt := wizard.Options{
 		Dir:           *dir,
 		Kubo:          *kuboAddr,
+		Filebase:      *filebase,
+		FilebaseURL:   os.Getenv("REPINIT_FILEBASE_URL"),
 		Concurrency:   *concurrency,
 		Reverify:      *reverify,
 		SetAsideAfter: 5,

@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -134,6 +136,32 @@ func twoFiles(t *testing.T) *httptest.Server {
 
 func run(t *testing.T, opt Options, input string) string {
 	t.Helper()
+	return runFrom(t, opt, strings.NewReader(input))
+}
+
+// steps is test input handed over one line per Read, so a test can change a
+// fake between two answers: before[i], if set, runs just before line i is
+// read.
+type steps struct {
+	lines  []string
+	before map[int]func()
+	n      int
+}
+
+func (s *steps) Read(p []byte) (int, error) {
+	if s.n >= len(s.lines) {
+		return 0, io.EOF
+	}
+	if f := s.before[s.n]; f != nil {
+		f()
+	}
+	k := copy(p, s.lines[s.n]+"\n")
+	s.n++
+	return k, nil
+}
+
+func runFrom(t *testing.T, opt Options, in io.Reader) string {
+	t.Helper()
 	var out bytes.Buffer
 	if opt.Version == "" {
 		opt.Version = "test"
@@ -144,7 +172,10 @@ func run(t *testing.T, opt Options, input string) string {
 	if opt.Gateways == nil {
 		opt.Gateways = []string{}
 	}
-	err := Run(context.Background(), NewTestUI(strings.NewReader(input), &out), opt)
+	if opt.FilebaseRetryWait == nil {
+		opt.FilebaseRetryWait = func(int) time.Duration { return time.Millisecond }
+	}
+	err := Run(context.Background(), NewTestUI(in, &out), opt)
 	if testing.Verbose() {
 		t.Log("\n" + out.String())
 	}
@@ -163,7 +194,8 @@ func TestWizardPinsBackupsOnTheNodeGiven(t *testing.T) {
 	for _, s := range []string{
 		"Connected to IPFS node at " + node.URL(),
 		"Pin 2 backed-up files on this node?",
-		"only while it is running and can be reached from the internet",
+		"switched on, connected to the internet, and",
+		nodeSafetyURL,
 		"Pinned on your IPFS node and checked: 2 of 2.",
 	} {
 		if !strings.Contains(out, s) {
@@ -209,7 +241,7 @@ func TestWizardSkipsBlockfrostAndFindsTheLocalNode(t *testing.T) {
 	// A third run finds nothing left to do.
 	out = run(t, Options{Dir: dir, LocalNode: node.URL(), BlockfrostURL: bf.URL}, "\n\n")
 	if !strings.Contains(out, "Checking that the 2 files pinned on this node by an earlier run are still there.") ||
-		!strings.Contains(out, "All 2 are still pinned on the node.") {
+		!strings.Contains(out, "All 2 are still pinned on this node.") {
 		t.Errorf("third run:\n%s", out)
 	}
 	node.Mu.Lock()
@@ -223,21 +255,88 @@ func TestWizardWithNoNodeRecommendsKubo(t *testing.T) {
 	bf := twoFiles(t)
 	gone := httptest.NewServer(http.NotFoundHandler())
 	gone.Close()
-	// The project ID, then Enter for "no" to a node on another machine.
-	out := run(t, Options{Dir: t.TempDir(), LocalNode: gone.URL, BlockfrostURL: bf.URL}, secretID+"\n\n")
+	// The project ID, Enter for "no" to a node on another machine, and
+	// Enter for "no" to looking for a node in step 5.
+	out := run(t, Options{Dir: t.TempDir(), LocalNode: gone.URL, BlockfrostURL: bf.URL}, secretID+"\n\n\n")
 	for _, s := range []string{
 		"No IPFS node is running on this computer.",
-		"No IPFS node is connected, so nothing is pinned in this step.",
+		"No IPFS node is connected, so nothing is pinned yet.",
+		"switched on, connected to the internet, and",
+		nodeSafetyURL,
 		kuboInstallURL,
 		desktopInstallURL,
+		"Look for an IPFS node on this computer? [y/N]",
+		"Not using an IPFS node. To pin your files on one later",
+		"Step 6 of 6",
 		"Backed up and checked: 2 of 2",
 	} {
 		if !strings.Contains(out, s) {
 			t.Errorf("missing %q:\n%s", s, out)
 		}
 	}
+	if strings.Contains(out, "Looking for an IPFS node") {
+		t.Errorf("looked for a node after the user said no:\n%s", out)
+	}
 	if strings.Contains(out, "Pinned on") {
 		t.Errorf("reports a pin with no node:\n%s", out)
+	}
+}
+
+// A node the user starts while step 5 waits is found when they ask, even
+// after a first look that found nothing, and the backups are pinned on it
+// in the same run.
+func TestWizardFindsANodeStartedDuringStep5(t *testing.T) {
+	bf := twoFiles(t)
+	node := testutil.NewFakeKubo(t)
+	dead := func(d bool) func() {
+		return func() {
+			node.Mu.Lock()
+			node.Dead = d
+			node.Mu.Unlock()
+		}
+	}
+	dead(true)()
+	in := &steps{
+		// The project ID; no to a node elsewhere; look (nothing yet); look
+		// again once the node is up; Enter to pin.
+		lines:  []string{secretID, "", "y", "y", ""},
+		before: map[int]func(){3: dead(false)},
+	}
+	dir := t.TempDir()
+	out := runFrom(t, Options{Dir: dir, LocalNode: node.URL(), BlockfrostURL: bf.URL, NodeWait: time.Millisecond}, in)
+	for _, s := range []string{
+		"No IPFS node is running on this computer.",
+		"Look for an IPFS node on this computer? [y/N]",
+		"No IPFS node answered on this computer.",
+		"Connected to IPFS node at " + node.URL(),
+		"Pin 2 backed-up files on this node?",
+		"Pinned on your IPFS node and checked: 2 of 2.",
+	} {
+		if !strings.Contains(out, s) {
+			t.Errorf("missing %q:\n%s", s, out)
+		}
+	}
+	// The caveats are said once, before the node is set up, and again once
+	// it is connected.
+	if n := strings.Count(out, nodeSafetyURL); n != 2 {
+		t.Errorf("safety link shown %d times:\n%s", n, out)
+	}
+	node.Mu.Lock()
+	if len(node.Imports) != 2 {
+		t.Errorf("%d imports", len(node.Imports))
+	}
+	node.Mu.Unlock()
+}
+
+// With -kubo none, step 5 asks nothing but says how to pin on a node later.
+func TestWizardWithNoNodeFlagSaysHowToPinOnANodeLater(t *testing.T) {
+	bf := twoFiles(t)
+	out := run(t, Options{Dir: t.TempDir(), Kubo: "none", BlockfrostURL: bf.URL}, secretID+"\n")
+	if !strings.Contains(out, "run the program again without -kubo none") {
+		t.Errorf("output:\n%s", out)
+	}
+	if strings.Contains(out, "Look for an IPFS node") {
+		t.Errorf("asked to look for a node with -kubo none:\n%s", out)
 	}
 }
 
@@ -314,7 +413,7 @@ func TestWizardDecliningTheLocalNodeIsNotToldToInstallOne(t *testing.T) {
 	if !strings.Contains(out, "You chose not to use the IPFS node on this computer") {
 		t.Errorf("output:\n%s", out)
 	}
-	if strings.Contains(out, kuboInstallURL) {
+	if strings.Contains(out, kuboInstallURL) || strings.Contains(out, "Look for an IPFS node") {
 		t.Errorf("told to install Kubo after declining a running node:\n%s", out)
 	}
 }
@@ -362,7 +461,7 @@ func TestWizardChecksEarlierPinsEvenWhenNothingNewIsPinned(t *testing.T) {
 	out := run(t, Options{Dir: dir, Kubo: node.URL(), BlockfrostURL: bf.URL}, "\nn\n")
 	for _, s := range []string{
 		"Checking that the 2 files pinned on this node by an earlier run are still there.",
-		"1 is still pinned on the node.",
+		"1 is still pinned on this node.",
 		"1 is no longer pinned there.",
 		"Pin the 1 backed-up file not pinned on this node? [Y/n]",
 		"Nothing was pinned.",
@@ -373,7 +472,90 @@ func TestWizardChecksEarlierPinsEvenWhenNothingNewIsPinned(t *testing.T) {
 		}
 	}
 	rep, _ := os.ReadFile(filepath.Join(dir, report.FileName))
-	if !strings.Contains(string(rep), lost+"\n    pinned here by an earlier run, but no longer pinned on the node") {
+	if !strings.Contains(string(rep), lost+"\n    an earlier run pinned it, but it is no longer pinned there") {
 		t.Errorf("report:\n%s", rep)
+	}
+}
+
+// recordIDs wraps a fake Blockfrost so a test can see every project ID
+// that reached it.
+func recordIDs(srv *httptest.Server) func() []string {
+	inner := srv.Config.Handler
+	var mu sync.Mutex
+	var seen []string
+	srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Header.Get("project_id"))
+		mu.Unlock()
+		inner.ServeHTTP(w, r)
+	})
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), seen...)
+	}
+}
+
+// A Cardano project ID pasted at step 2 is named as one and never sent to
+// Blockfrost, and the IPFS ID entered next is used.
+func TestWizardRefusesACardanoProjectID(t *testing.T) {
+	const cardanoID = "mainnetAbCdEfGhIjKlMnOpQrStUvWxYz012345"
+	bf := twoFiles(t)
+	seen := recordIDs(bf)
+	out := run(t, Options{Dir: t.TempDir(), Kubo: "none", Filebase: "none", BlockfrostURL: bf.URL}, cardanoID+"\n"+secretID+"\n")
+	for _, want := range []string{
+		"That looks like a Cardano mainnet project ID, so it was not sent.",
+		"needs the ID of an IPFS project, which starts with \"ipfs\"",
+		"Backed up and checked: 2 of 2",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	for _, id := range seen() {
+		if id != secretID {
+			t.Fatalf("Blockfrost was sent %q", id)
+		}
+	}
+}
+
+// Three entries that are not IPFS project IDs end the run before anything
+// reaches Blockfrost.
+func TestWizardStopsAfterThreeIDsThatAreNotIPFS(t *testing.T) {
+	bf := twoFiles(t)
+	seen := recordIDs(bf)
+	var out bytes.Buffer
+	input := "preprodAbCdEfGhIjKlMnOpQrStUvWxYz012345\npreviewAbCdEfGhIjKlMnOpQrStUvWxYz012345\nnot-an-id\n"
+	err := Run(context.Background(), NewTestUI(strings.NewReader(input), &out),
+		Options{Version: "test", Concurrency: 2, Gateways: []string{}, Dir: t.TempDir(), Kubo: "none", Filebase: "none", BlockfrostURL: bf.URL})
+	if err == nil {
+		t.Fatalf("Run went on after three IDs that are not IPFS project IDs:\n%s", out.String())
+	}
+	for _, want := range []string{
+		"That looks like a Cardano preprod project ID, so it was not sent.",
+		"That looks like a Cardano preview project ID, so it was not sent.",
+		"That is not a Blockfrost IPFS project ID",
+		"Check the ID on your Blockfrost dashboard and run the program again.",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, out.String())
+		}
+	}
+	if ids := seen(); len(ids) != 0 {
+		t.Errorf("Blockfrost got %d requests", len(ids))
+	}
+}
+
+// With nothing backed up, step 5 says so and does not walk the user through
+// setting up a node.
+func TestWizardStep5WithNothingBackedUpOffersNoNode(t *testing.T) {
+	c := testutil.ImportFile(t, testutil.NewMemDAG(), testutil.RandomBytes(3, 100), testutil.KuboDefault).String()
+	bf := fakeBlockfrost(t, []map[string]any{{"ipfs_hash": c, "size": "100", "state": "pinned", "time_created": 1, "time_pinned": 2, "filecoin": false}}, map[string][]byte{})
+	gone := httptest.NewServer(http.NotFoundHandler())
+	gone.Close()
+	// The project ID; no to a node elsewhere.
+	out := run(t, Options{Dir: t.TempDir(), LocalNode: gone.URL, BlockfrostURL: bf.URL, Filebase: "none", NodeWait: time.Millisecond}, secretID+"\n\n")
+	if !strings.Contains(out, "Nothing is backed up yet, so there is nothing to pin.") || strings.Contains(out, "Look for an IPFS node") {
+		t.Errorf("step 5 with nothing backed up:\n%s", out)
 	}
 }

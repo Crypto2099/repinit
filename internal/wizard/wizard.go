@@ -24,15 +24,26 @@ import (
 	"github.com/crypto2099/repinit/internal/kubo"
 	"github.com/crypto2099/repinit/internal/manifest"
 	"github.com/crypto2099/repinit/internal/report"
+	"github.com/crypto2099/repinit/internal/restore"
 )
 
 // Options come from command-line flags. Their zero values mean "ask".
 type Options struct {
 	Dir  string
 	Kubo string // address, or "none"
+	// Filebase is "none" to skip pinning on Filebase.
+	Filebase string
+	// FilebaseURL overrides Filebase's RPC address, for tests.
+	FilebaseURL string
+	// FilebaseRetryWait, if set, replaces the pause before each retry of a
+	// Filebase call, for tests.
+	FilebaseRetryWait func(attempt int) time.Duration
 	// LocalNode is where a node on this computer is looked for when Kubo
 	// is not given. Empty means Kubo's default address.
-	LocalNode   string
+	LocalNode string
+	// NodeWait is how long step 5 keeps looking for a node the user has
+	// just started. Zero means defaultNodeWait.
+	NodeWait    time.Duration
 	Gateways    []string
 	Concurrency int
 	Reverify    bool
@@ -61,12 +72,13 @@ func Run(ctx context.Context, u *UI, opt Options) error {
 	u.Say("files pinned there may no longer be downloadable. This program:")
 	u.Say("  1. lists every file you pinned with Blockfrost,")
 	u.Say("  2. saves a checked copy of each one on this computer,")
-	u.Say("  3. if you run your own IPFS node, pins the copies on it, and")
+	u.Say("  3. if you want, pins the copies with Filebase (a pinning service), on")
+	u.Say("     your own IPFS node, or with both, and")
 	u.Say("  4. tells you, file by file, which are safe and which are still at risk.")
 	u.Say("It only reads from Blockfrost. It never deletes or changes anything there.")
 
 	// Step 1: the working folder.
-	u.Heading("Step 1 of 5: where to keep the backup")
+	u.Heading("Step 1 of 6: where to keep the backup")
 	dir, err := chooseDir(u, opt.Dir)
 	if err != nil {
 		return err
@@ -97,7 +109,7 @@ func Run(ctx context.Context, u *UI, opt Options) error {
 	}
 
 	// Step 2: the Blockfrost project ID.
-	u.Heading("Step 2 of 5: your Blockfrost IPFS project ID")
+	u.Heading("Step 2 of 6: your Blockfrost IPFS project ID")
 	u.Say("This is the project ID of your Blockfrost IPFS project. It starts with")
 	u.Say("\"ipfs\" and is shown on your Blockfrost dashboard. What you type will not")
 	u.Say("show on screen. It is used only while this program runs and is never saved.")
@@ -150,18 +162,14 @@ func Run(ctx context.Context, u *UI, opt Options) error {
 	}
 
 	// Step 3: an optional IPFS node of the user's own.
-	u.Heading("Step 3 of 5: your own IPFS node (optional)")
-	local := opt.LocalNode
-	if local == "" {
-		local = kubo.DefaultAPI
-	}
-	kc, declined, err := chooseKubo(ctx, u, opt.Kubo, local, logger)
+	u.Heading("Step 3 of 6: your own IPFS node (optional)")
+	kc, declined, err := chooseKubo(ctx, u, opt.Kubo, opt.localNode(), logger)
 	if err != nil {
 		return err
 	}
 
 	// Step 4: the backup.
-	u.Heading("Step 4 of 5: backing up")
+	u.Heading("Step 4 of 6: backing up")
 	sources := buildSources(opt, kc, bf)
 	switch {
 	case !needBackup:
@@ -184,9 +192,23 @@ func Run(ctx context.Context, u *UI, opt Options) error {
 		}
 	}
 
+	// Steps 5 and 6 ask questions. The report is saved before each, so a
+	// window closed at a prompt still leaves one in the folder.
+	saveReport(m, "")
+
 	// Step 5: pinning the backups on the node.
-	u.Heading("Step 5 of 5: pinning on your IPFS node")
-	note := pinOnNode(ctx, u, m, kc, declined, opt, logger)
+	u.Heading("Step 5 of 6: pinning on your IPFS node")
+	note, stopped := pinOnNode(ctx, u, m, kc, declined, opt, logger)
+	if endsRun(stopped) {
+		return finish(u, m, note, logger)
+	}
+	saveReport(m, note)
+
+	// Step 6: pinning the backups on Filebase.
+	u.Heading("Step 6 of 6: pinning on Filebase (optional)")
+	if fbNote, _ := pinOnFilebase(ctx, u, m, opt, logger); fbNote != "" {
+		note = strings.TrimSpace(note + "\n\n" + fbNote)
+	}
 	return finish(u, m, note, logger)
 }
 
@@ -216,6 +238,19 @@ func runBackup(ctx context.Context, u *UI, m *manifest.Manifest, opt Options, so
 	}
 	logger.Info("backup done", "total", res.Total, "already", res.AlreadyDone, "new", res.BackedUp, "failed", res.Failed, "remaining", res.Remaining)
 	return res, nil
+}
+
+// endsRun reports whether a pinning step stopped for a reason that ends the
+// whole run: the user interrupted it, the disk filled, or progress could
+// not be saved. Any later step would only meet the same condition.
+func endsRun(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, fsutil.ErrDiskFull) || errors.Is(err, restore.ErrSave)
+}
+
+// saveReport writes the report as things stand. A failure is ignored here;
+// finish writes it again and says if it cannot.
+func saveReport(m *manifest.Manifest, note string) {
+	report.Write(m, report.Build(m, time.Now(), note))
 }
 
 func finish(u *UI, m *manifest.Manifest, note string, logger *slog.Logger) error {
@@ -339,13 +374,26 @@ func listPins(ctx context.Context, u *UI, m *manifest.Manifest, opt Options, log
 			u.Say("Nothing was entered. Paste the project ID and press Enter.")
 			continue
 		}
-		if !blockfrost.LooksLikeIPFSProjectID(id) {
+		// Anything else pasted here, such as a Filebase token still on the
+		// clipboard, is not sent to Blockfrost.
+		if !strings.HasPrefix(id, "ipfs") {
+			cardano := false
 			for _, net := range []string{"mainnet", "preprod", "preview"} {
 				if strings.HasPrefix(id, net) {
-					u.Say("That looks like a Cardano %s project ID. This program needs the ID of", net)
-					u.Say("an IPFS project, which starts with \"ipfs\".")
+					u.Say("That looks like a Cardano %s project ID, so it was not sent. This", net)
+					u.Say("program needs the ID of an IPFS project, which starts with \"ipfs\".")
+					cardano = true
 				}
 			}
+			if !cardano {
+				u.Say("That is not a Blockfrost IPFS project ID, which starts with \"ipfs\", so it")
+				u.Say("was not sent anywhere. Copy the ID from your Blockfrost dashboard.")
+			}
+			if rejected++; rejected >= 3 {
+				u.Say("Check the ID on your Blockfrost dashboard and run the program again.")
+				return nil, inventory.Summary{}, errors.New("no Blockfrost IPFS project ID was entered")
+			}
+			continue
 		}
 		bf := blockfrost.New(id)
 		if opt.BlockfrostURL != "" {
@@ -404,6 +452,20 @@ func (o Options) now() time.Time {
 		return o.Now()
 	}
 	return time.Now()
+}
+
+func (o Options) localNode() string {
+	if o.LocalNode != "" {
+		return o.LocalNode
+	}
+	return kubo.DefaultAPI
+}
+
+func (o Options) nodeWait() time.Duration {
+	if o.NodeWait > 0 {
+		return o.NodeWait
+	}
+	return defaultNodeWait
 }
 
 // skipBlockfrost decides whether to go on with the saved list when the user
@@ -499,7 +561,7 @@ func chooseKubo(ctx context.Context, u *UI, given, local string, logger *slog.Lo
 			addr = local
 		} else {
 			u.Say("No IPFS node is running on this computer. This is optional: say no if you")
-			u.Say("do not run one. The last step says how to set one up.")
+			u.Say("do not run one. Step 5 says how to set one up, and waits while you do.")
 			yes, err := u.YesNo("Use an IPFS node on another machine?", false)
 			if err != nil || !yes {
 				return nil, false, err

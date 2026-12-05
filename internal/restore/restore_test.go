@@ -225,7 +225,7 @@ func TestOnlyAVerifiedReadBackCounts(t *testing.T) {
 		t.Fatalf("result %+v", res)
 	}
 	id := "kubo:" + n.PeerID
-	for i, want := range []string{"could not pin it: datastore full", "does not list it as pinned", "reading it back failed"} {
+	for i, want := range []string{"could not pin it: datastore full", "does not list it as pinned", "sent, but not confirmed"} {
 		r := f.restore(f.cids[i], id)
 		if r == nil || r.Status != manifest.RestoreFailed || !strings.Contains(r.Error, want) {
 			t.Errorf("cid %d: %+v, want error containing %q", i, r, want)
@@ -351,7 +351,7 @@ func TestLostPinIsRecordedBeforeTheRunCanStop(t *testing.T) {
 	}
 	for _, c := range f.cids {
 		r := f.restore(c, "kubo:"+n.PeerID)
-		if r == nil || r.Status != manifest.RestoreFailed || !strings.Contains(r.Error, "no longer pinned on the node") {
+		if r == nil || r.Status != manifest.RestoreFailed || !strings.Contains(r.Error, "no longer pinned there") {
 			t.Errorf("%s: %+v", c, r)
 		}
 	}

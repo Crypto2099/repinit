@@ -14,8 +14,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+
+	gocid "github.com/ipfs/go-cid"
 
 	"github.com/crypto2099/repinit/internal/netutil"
 )
@@ -27,6 +30,9 @@ const DefaultAPI = "http://127.0.0.1:5001"
 // with 405.
 type Client struct {
 	Base string
+	// Name says who answers, in messages: empty for a node, or the name of
+	// a service that offers the same API, such as "Filebase".
+	Name string
 	// Auth, if set, is the node's API secret, in any of the forms Kubo's
 	// API.Authorizations AuthSecret takes: "bearer:TOKEN", "basic:USER:PASS",
 	// or a bare token. It is never logged.
@@ -95,17 +101,55 @@ func authHeader(secret string) string {
 	return "Bearer " + secret
 }
 
-// ErrUnreachable wraps a failure to connect to the node at all. Every
-// further call would fail the same way.
-var ErrUnreachable = errors.New("cannot reach the IPFS node")
+// ErrUnreachable wraps a failure to connect at all. Every further call
+// would fail the same way.
+var ErrUnreachable = errors.New("cannot connect")
+
+// scrub removes the API secret from text that came back from the other
+// end, in case an error message repeats it, so it cannot reach the
+// manifest, the log or the screen.
+func (c *Client) scrub(s string) string {
+	secret := strings.TrimSpace(c.Auth)
+	if i := strings.IndexByte(secret, ':'); i >= 0 && (strings.EqualFold(secret[:i], "bearer") || strings.EqualFold(secret[:i], "basic")) {
+		secret = secret[i+1:]
+	}
+	if len(secret) < 4 {
+		return s
+	}
+	return strings.ReplaceAll(s, secret, "<token>")
+}
+
+// who names the other end in messages.
+func (c *Client) who() string {
+	if c.Name == "" {
+		return "the IPFS node"
+	}
+	return c.Name
+}
 
 // Error is an unsuccessful RPC response.
 type Error struct {
 	Status  int
 	Message string
+	// Service is the Client's Name: empty for a node.
+	Service string
+	// RetryAfter is how long the answer asked to wait before trying again,
+	// if it said.
+	RetryAfter time.Duration
 }
 
 func (e *Error) Error() string {
+	if e.Service != "" {
+		switch {
+		case (e.Status == http.StatusUnauthorized || e.Status == http.StatusForbidden) && e.Message != "":
+			return fmt.Sprintf("%s refused the request (HTTP %d): %s", e.Service, e.Status, e.Message)
+		case e.Status == http.StatusUnauthorized || e.Status == http.StatusForbidden:
+			return fmt.Sprintf("%s refused the token (HTTP %d)", e.Service, e.Status)
+		case e.Message != "":
+			return fmt.Sprintf("%s error (HTTP %d): %s", e.Service, e.Status, e.Message)
+		}
+		return fmt.Sprintf("%s error (HTTP %d)", e.Service, e.Status)
+	}
 	switch e.Status {
 	case http.StatusUnauthorized:
 		return "the IPFS node needs an API password (HTTP 401)"
@@ -150,9 +194,9 @@ func (c *Client) postIdle(ctx context.Context, idle *netutil.IdleTimeout, cmd st
 			err = ue.Err
 		}
 		if idle.Fired() {
-			return nil, nil, fmt.Errorf("the IPFS node did not answer within %s", c.Idle)
+			return nil, nil, fmt.Errorf("%s did not answer within %s", c.who(), c.Idle)
 		}
-		return nil, nil, fmt.Errorf("%w at %s: %w", ErrUnreachable, c.Base, err)
+		return nil, nil, fmt.Errorf("%w to %s at %s: %w", ErrUnreachable, c.who(), c.Base, err)
 	}
 	if resp.StatusCode != http.StatusOK {
 		defer resp.Body.Close()
@@ -162,7 +206,11 @@ func (c *Client) postIdle(ctx context.Context, idle *netutil.IdleTimeout, cmd st
 		if json.Unmarshal(b, &e) != nil {
 			e.Message = strings.TrimSpace(string(b))
 		}
-		return nil, nil, &Error{Status: resp.StatusCode, Message: netutil.Clean(e.Message, 300)}
+		ke := &Error{Status: resp.StatusCode, Message: netutil.Clean(c.scrub(e.Message), 300), Service: c.Name}
+		if secs, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); err == nil && secs > 0 {
+			ke.RetryAfter = time.Duration(secs) * time.Second
+		}
+		return nil, nil, ke
 	}
 	return resp, idle, nil
 }
@@ -177,7 +225,7 @@ func (c *Client) Version(ctx context.Context) (string, error) {
 	defer resp.Body.Close()
 	var v struct{ Version string }
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&v); err != nil {
-		return "", fmt.Errorf("unexpected answer from the IPFS node: %w", err)
+		return "", fmt.Errorf("unexpected answer from %s: %w", c.who(), err)
 	}
 	return v.Version, nil
 }
@@ -193,14 +241,20 @@ func (c *Client) ID(ctx context.Context) (string, error) {
 	defer resp.Body.Close()
 	var v struct{ ID string }
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&v); err != nil || v.ID == "" {
-		return "", fmt.Errorf("unexpected answer from the IPFS node to id: %v", err)
+		return "", fmt.Errorf("unexpected answer from %s to id: %v", c.who(), err)
 	}
 	return v.ID, nil
 }
 
 // PinCheck reports whether cid is pinned recursively. A CID that is not
-// pinned is not an error: Kubo answers HTTP 500 with "is not pinned".
+// pinned is not an error: Kubo answers HTTP 500 with "is not pinned". Only
+// an entry for cid itself counts, in either CID version, so an answer about
+// some other pin is never taken for this one.
 func (c *Client) PinCheck(ctx context.Context, cid string) (bool, error) {
+	want, err := gocid.Decode(cid)
+	if err != nil {
+		return false, err
+	}
 	q := url.Values{"arg": {cid}, "type": {"recursive"}}
 	resp, idle, err := c.post(ctx, "pin/ls", q, nil, "")
 	if err != nil {
@@ -216,10 +270,11 @@ func (c *Client) PinCheck(ctx context.Context, cid string) (bool, error) {
 		Keys map[string]struct{ Type string }
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&v); err != nil {
-		return false, fmt.Errorf("unexpected answer from the IPFS node to pin/ls: %w", err)
+		return false, fmt.Errorf("unexpected answer from %s to pin/ls: %w", c.who(), err)
 	}
-	for _, k := range v.Keys {
-		if k.Type == "recursive" {
+	for key, k := range v.Keys {
+		got, err := gocid.Decode(key)
+		if err == nil && k.Type == "recursive" && got.Type() == want.Type() && string(got.Hash()) == string(want.Hash()) {
 			return true, nil
 		}
 	}
@@ -255,12 +310,12 @@ func (c *Client) PinAdd(ctx context.Context, cid string) error {
 			break
 		} else if err != nil {
 			if idle.Fired() {
-				return fmt.Errorf("the IPFS node found no more of %s for %s", cid, c.Idle)
+				return fmt.Errorf("%s found no more of %s for %s", c.who(), cid, c.Idle)
 			}
 			return fmt.Errorf("reading pin/add answer: %w", err)
 		}
 		if msg.Type == "error" {
-			return &Error{Status: http.StatusInternalServerError, Message: netutil.Clean(msg.Message, 300)}
+			return &Error{Status: http.StatusInternalServerError, Message: netutil.Clean(c.scrub(msg.Message), 300), Service: c.Name}
 		}
 		if msg.Progress > last {
 			last = msg.Progress
@@ -271,10 +326,10 @@ func (c *Client) PinAdd(ctx context.Context, cid string) error {
 		}
 	}
 	if e := resp.Trailer.Get("X-Stream-Error"); e != "" {
-		return &Error{Status: http.StatusInternalServerError, Message: netutil.Clean(e, 300)}
+		return &Error{Status: http.StatusInternalServerError, Message: netutil.Clean(c.scrub(e), 300), Service: c.Name}
 	}
 	if !pinned {
-		return fmt.Errorf("the IPFS node did not confirm the pin for %s", cid)
+		return fmt.Errorf("%s did not confirm the pin for %s", c.who(), cid)
 	}
 	return nil
 }
@@ -366,11 +421,33 @@ func (c *Client) DagImport(ctx context.Context, carPath string) ([]ImportedRoot,
 			return roots, fmt.Errorf("reading dag/import answer: %w", err)
 		}
 		if msg.Type == "error" {
-			return roots, &Error{Status: http.StatusInternalServerError, Message: netutil.Clean(msg.Message, 300)}
+			return roots, &Error{Status: http.StatusInternalServerError, Message: netutil.Clean(c.scrub(msg.Message), 300), Service: c.Name}
 		}
 		if msg.Root != nil {
-			roots = append(roots, ImportedRoot{CID: msg.Root.Cid.Slash, PinError: msg.Root.PinErrorMsg})
+			roots = append(roots, ImportedRoot{CID: msg.Root.Cid.Slash, PinError: c.scrub(msg.Root.PinErrorMsg)})
 		}
 	}
 	return roots, nil
+}
+
+// BlockGet returns the block cid names, as raw bytes. The caller must check
+// them against the CID. A block larger than max is refused unread.
+func (c *Client) BlockGet(ctx context.Context, cid string, max int64) ([]byte, error) {
+	resp, idle, err := c.post(ctx, "block/get", url.Values{"arg": {cid}}, nil, "")
+	if err != nil {
+		return nil, err
+	}
+	defer idle.Stop()
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(idle.Reader(resp.Body), max+1))
+	if err != nil {
+		if idle.Fired() {
+			return nil, fmt.Errorf("%s stopped sending block %s for %s", c.who(), cid, c.Idle)
+		}
+		return nil, fmt.Errorf("reading block %s from %s: %w", cid, c.who(), err)
+	}
+	if int64(len(data)) > max {
+		return nil, fmt.Errorf("%s sent more than %d bytes for block %s", c.who(), max, cid)
+	}
+	return data, nil
 }

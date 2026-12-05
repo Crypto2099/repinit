@@ -46,6 +46,12 @@ type Destination interface {
 	Fatal(err error) bool
 }
 
+// probeTimer is a Destination whose Probe needs longer than a node on the
+// local network, such as a service whose calls are retried when it is busy.
+type probeTimer interface {
+	ProbeTimeout() time.Duration
+}
+
 // Config controls a restore run.
 type Config struct {
 	Dest        Destination
@@ -176,19 +182,22 @@ func Run(ctx context.Context, m *manifest.Manifest, cfg Config) (Result, error) 
 		}
 		var why string
 		switch {
+		case ctx.Err() != nil:
+			// An interrupt during a pause between retries returns the
+			// answer that caused the pause, which must not be taken for
+			// the reason the run stopped.
+			return
 		case err != nil && cfg.Dest.Fatal(err):
 			r.stop(err)
-			return
-		case ctx.Err() != nil:
 			return
 		case err == nil && ok:
 			r.still.Add(1)
 			return
 		case err == nil:
-			why = "pinned here by an earlier run, but no longer pinned on the node"
+			why = "an earlier run pinned it, but it is no longer pinned there"
 		default:
 			unclear.Add(1)
-			why = "pinned here by an earlier run, but the node did not confirm it: " + err.Error()
+			why = "an earlier run pinned it, but this run could not confirm it: " + err.Error()
 		}
 		if !r.record(j.cid, &manifest.Restore{Status: manifest.RestoreFailed, Error: netutil.Clean(why, 500), UpdatedAt: time.Now().UTC()}, nil) {
 			return
@@ -397,7 +406,11 @@ func (r *runner) stopping(ctx context.Context, err error) bool {
 	if errors.Is(err, errBadBackup) {
 		return false
 	}
-	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	wait := 15 * time.Second
+	if pt, ok := r.cfg.Dest.(probeTimer); ok {
+		wait = pt.ProbeTimeout()
+	}
+	pctx, cancel := context.WithTimeout(ctx, wait)
 	perr := r.cfg.Dest.Probe(pctx)
 	cancel()
 	if perr != nil && r.cfg.Dest.Fatal(perr) {
@@ -422,7 +435,7 @@ func (r *runner) pinAndCheck(ctx context.Context, c, carAbs string, limit int64)
 	}
 	stats, err := r.cfg.Dest.Check(ctx, id, r.tmpDir, limit)
 	if err != nil {
-		return stats, fmt.Errorf("pinned, but reading it back failed: %w", err)
+		return stats, fmt.Errorf("sent, but not confirmed: %w", err)
 	}
 	return stats, nil
 }

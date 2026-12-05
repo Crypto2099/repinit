@@ -14,6 +14,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	gocid "github.com/ipfs/go-cid"
+	"github.com/multiformats/go-multihash"
 )
 
 func TestNormalizeAddr(t *testing.T) {
@@ -201,30 +204,45 @@ func TestIDReturnsPeerID(t *testing.T) {
 
 // Kubo answers pin/ls for a CID that is not pinned with HTTP 500, which is
 // an answer, not a failure.
+func testCID(s string) gocid.Cid {
+	h, err := multihash.Sum([]byte(s), multihash.SHA2_256, -1)
+	if err != nil {
+		panic(err)
+	}
+	return gocid.NewCidV0(h)
+}
+
 func TestPinCheck(t *testing.T) {
+	pinned, not, v1, other, unrelated := testCID("pinned"), testCID("not"), testCID("v1"), testCID("other"), testCID("unrelated")
 	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		if q.Get("type") != "recursive" {
 			t.Errorf("pin/ls without type=recursive: %s", r.URL)
 		}
 		switch q.Get("arg") {
-		case "QmPinned":
-			w.Write([]byte(`{"Keys":{"QmPinned":{"Type":"recursive","Name":""}}}`))
-		case "QmNot":
+		case pinned.String():
+			w.Write([]byte(`{"Keys":{"` + pinned.String() + `":{"Type":"recursive","Name":""}}}`))
+		case not.String():
 			w.WriteHeader(500)
-			w.Write([]byte(`{"Message":"path '/ipfs/QmNot' is not pinned","Code":0,"Type":"error"}`))
+			w.Write([]byte(`{"Message":"path '/ipfs/` + not.String() + `' is not pinned","Code":0,"Type":"error"}`))
+		case v1.String():
+			// The same content named in CIDv1.
+			w.Write([]byte(`{"Keys":{"` + gocid.NewCidV1(gocid.DagProtobuf, v1.Hash()).String() + `":{"Type":"recursive"}}}`))
+		case other.String():
+			// An answer about some other pin.
+			w.Write([]byte(`{"Keys":{"` + unrelated.String() + `":{"Type":"recursive"}}}`))
 		default:
 			w.WriteHeader(500)
 			w.Write([]byte(`{"Message":"repo is locked","Code":0,"Type":"error"}`))
 		}
 	})
-	for cid, want := range map[string]bool{"QmPinned": true, "QmNot": false} {
-		got, err := c.PinCheck(context.Background(), cid)
+	for cid, want := range map[gocid.Cid]bool{pinned: true, not: false, v1: true, other: false} {
+		got, err := c.PinCheck(context.Background(), cid.String())
 		if err != nil || got != want {
-			t.Errorf("PinCheck(%s) = %v, %v", cid, got, err)
+			t.Errorf("PinCheck(%s) = %v, %v; want %v", cid, got, err, want)
 		}
 	}
-	if _, err := c.PinCheck(context.Background(), "QmOther"); err == nil {
+	if _, err := c.PinCheck(context.Background(), testCID("locked").String()); err == nil {
 		t.Error("a node error was taken as an answer")
 	}
 }
@@ -302,5 +320,110 @@ func TestDagImportSlowUploadIsProgress(t *testing.T) {
 	}
 	if time.Since(start) < 2*c.Idle {
 		t.Fatalf("upload took only %s; the test no longer shows anything", time.Since(start))
+	}
+}
+
+func TestBlockGetReturnsRawBytesAndRefusesOversize(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v0/block/get" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		switch r.URL.Query().Get("arg") {
+		case "small":
+			w.Write([]byte("0123456789"))
+		case "big":
+			w.Write(make([]byte, 11))
+		default:
+			w.WriteHeader(500)
+			w.Write([]byte(`{"Message":"block not found","Code":0,"Type":"error"}`))
+		}
+	})
+	b, err := c.BlockGet(context.Background(), "small", 10)
+	if err != nil || string(b) != "0123456789" {
+		t.Fatalf("b=%q err=%v", b, err)
+	}
+	if _, err := c.BlockGet(context.Background(), "big", 10); err == nil || !strings.Contains(err.Error(), "more than 10 bytes") {
+		t.Fatalf("oversize block: %v", err)
+	}
+	var e *Error
+	if _, err := c.BlockGet(context.Background(), "missing", 10); !errors.As(err, &e) || e.Message != "block not found" {
+		t.Fatalf("missing block: %v", err)
+	}
+}
+
+// A service that offers Kubo's API is named in every message, and a refused
+// token reads as one.
+func TestServiceNameInMessages(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v0/version":
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			w.WriteHeader(500)
+			w.Write([]byte(`{"Message":"over quota","Type":"error"}`))
+		}
+	})
+	c.Name = "Filebase"
+	_, err := c.Version(context.Background())
+	if err == nil || err.Error() != "Filebase refused the token (HTTP 403)" {
+		t.Fatalf("err = %v", err)
+	}
+	_, err = c.PinCheck(context.Background(), testCID("x").String())
+	if err == nil || err.Error() != "Filebase error (HTTP 500): over quota" {
+		t.Fatalf("err = %v", err)
+	}
+
+	srv := httptest.NewServer(http.NotFoundHandler())
+	srv.Close()
+	gone, _ := New(srv.URL)
+	gone.Name = "Filebase"
+	_, err = gone.Version(context.Background())
+	if !errors.Is(err, ErrUnreachable) || !strings.HasPrefix(err.Error(), "cannot connect to Filebase at "+srv.URL) {
+		t.Fatalf("err = %v", err)
+	}
+	gone.Name = ""
+	if _, err = gone.Version(context.Background()); !strings.HasPrefix(err.Error(), "cannot connect to the IPFS node at ") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// An error message that repeats the token never carries it further, and a
+// Retry-After is kept.
+func TestServiceErrorsLeaveOutTheToken(t *testing.T) {
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		w.Header().Set("Retry-After", "7")
+		w.WriteHeader(http.StatusTooManyRequests)
+		w.Write([]byte(`{"Message":"slow down, token ` + tok + `"}`))
+	})
+	c.Name = "Filebase"
+	c.Auth = "bearer:VerySecretToken123"
+	_, err := c.Version(context.Background())
+	var e *Error
+	if !errors.As(err, &e) || e.RetryAfter != 7*time.Second {
+		t.Fatalf("err = %v", err)
+	}
+	if strings.Contains(err.Error(), "VerySecretToken123") || !strings.Contains(err.Error(), "slow down, token <token>") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// The token is removed before a long message is cut short, so no part of it
+// survives at the cut.
+func TestTokenScrubbedBeforeTruncation(t *testing.T) {
+	tok := "QUJDREVGR0hJSktMTU5PUDpzZWNyZXRzZWNyZXRzZWNyZXRzZWNyZXQ6bXlidWNrZXQ="
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		w.Write([]byte(`{"Message":"` + strings.Repeat("x", 280) + ` bad token ` + tok + `"}`))
+	}))
+	defer srv.Close()
+	c := &Client{Base: srv.URL, Name: "Filebase", Auth: "bearer:" + tok, HTTP: srv.Client(), Idle: 5 * time.Second}
+	_, err := c.Version(context.Background())
+	if err == nil {
+		t.Fatal("no error")
+	}
+	if strings.Contains(err.Error(), tok[:5]) {
+		t.Errorf("part of the token survived: %q", err.Error())
 	}
 }

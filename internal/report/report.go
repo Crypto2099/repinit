@@ -135,6 +135,9 @@ func Destinations(m *manifest.Manifest) []DestCounts {
 // destLabel names a destination for the user. One node is "your IPFS
 // node"; several are told apart by the end of their peer IDs.
 func destLabel(d manifest.Destination, nodes int) string {
+	if d.Kind == manifest.KindFilebase {
+		return "Filebase"
+	}
 	if d.Kind != manifest.KindKubo {
 		return d.ID
 	}
@@ -172,10 +175,13 @@ func Build(m *manifest.Manifest, now time.Time, stopNote string) string {
 		w("  Not tried yet:                %d\n", c.NotTried)
 	}
 	dests := Destinations(m)
-	pinnedSomewhere := false
+	pinnedSomewhere, hosted := false, false
 	for _, dc := range dests {
 		w("  %-30s%d of %d backed up\n", "Pinned on "+dc.Label+":", dc.OK, dc.BackedUp)
 		pinnedSomewhere = pinnedSomewhere || dc.OK > 0
+		// A node's advice to also use a service is left out only when
+		// Filebase holds every backed-up CID.
+		hosted = hosted || (dc.Dest.Kind == manifest.KindFilebase && dc.OK > 0 && dc.OK == dc.BackedUp)
 	}
 	w("\n")
 	if stopNote != "" {
@@ -247,10 +253,9 @@ func Build(m *manifest.Manifest, now time.Time, stopNote string) string {
 		if !pinnedSomewhere {
 			w("  These copies are on this computer only. Marketplaces and wallets still\n")
 			w("  load your files from IPFS, so the content also needs pinning with a\n")
-			w("  service, such as Filebase or Pinata, or on an IPFS node that stays\n")
-			w("  online. This program can pin them on your own IPFS node now; pinning\n")
-			w("  them with a service comes in a later version, and it starts from\n")
-			w("  these files.\n\n")
+			w("  service, such as Filebase, or on an IPFS node that stays online. Run\n")
+			w("  this program again and answer yes when it offers Filebase or an IPFS\n")
+			w("  node. It pins them from these files.\n\n")
 		}
 	}
 
@@ -262,9 +267,18 @@ func Build(m *manifest.Manifest, now time.Time, stopNote string) string {
 		if dc.Dest.Address != "" {
 			w("  Last reached at %s on %s.\n", dc.Dest.Address, dc.Dest.LastUsed.Local().Format("2 January 2006 at 15:04"))
 		}
-		w("  Each CID counted here was pinned on the node, then read back from it\n")
-		w("  and checked block by block.\n\n")
-		if dc.NotTried > 0 {
+		filebase := dc.Dest.Kind == manifest.KindFilebase
+		if filebase {
+			w("  Each CID counted here was pinned in your Filebase bucket, then read\n")
+			w("  back from Filebase and checked block by block.\n\n")
+		} else {
+			w("  Each CID counted here was pinned on the node, then read back from it\n")
+			w("  and checked block by block.\n\n")
+		}
+		if dc.NotTried > 0 && filebase {
+			w("  Not pinned there yet: %d. Run this program again and enter your\n", dc.NotTried)
+			w("  Filebase token to pin them.\n\n")
+		} else if dc.NotTried > 0 {
 			w("  Not pinned there yet: %d. Run this program again while the node is\n", dc.NotTried)
 			w("  running to pin them.\n\n")
 		}
@@ -275,12 +289,21 @@ func Build(m *manifest.Manifest, now time.Time, stopNote string) string {
 				w("  %s%s\n    %s\n\n", p.CID, label(p), p.Restores[dc.Dest.ID].Error)
 			}
 		}
-		if dc.OK > 0 {
+		switch {
+		case dc.OK > 0 && filebase:
+			w("  Filebase keeps these files online, so marketplaces and wallets can load\n")
+			w("  them without your computer. Keep the backup folder as well: it is your\n")
+			w("  own copy.\n\n")
+		case dc.OK > 0 && hosted:
+			w("  Your node keeps these files, but marketplaces and wallets can load them\n")
+			w("  from it only while it is running and can be reached from the internet.\n")
+			w("  Keep the backup folder either way.\n\n")
+		case dc.OK > 0:
 			w("  Your node keeps these files, but marketplaces and wallets can load them\n")
 			w("  from it only while it is running and can be reached from the internet.\n")
 			w("  To keep them visible when it is not, also pin them with a service such\n")
-			w("  as Filebase or Pinata. That comes in a later version of this program,\n")
-			w("  and it starts from the backup folder. Keep the backup folder either way.\n\n")
+			w("  as Filebase: run this program again and answer yes when it offers\n")
+			w("  Filebase. Keep the backup folder either way.\n\n")
 		}
 	}
 	return b.String()

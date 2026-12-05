@@ -67,12 +67,16 @@ type Pin struct {
 }
 
 // Destination kinds.
-const KindKubo = "kubo"
+const (
+	KindKubo     = "kubo"
+	KindFilebase = "filebase"
+)
 
 // Destination is somewhere the backups are pinned. It holds no credentials.
 type Destination struct {
 	// ID is stable across runs: for a Kubo node, "kubo:" and its peer ID,
-	// so the same node reached at a new address is still the same place.
+	// so the same node reached at a new address is still the same place;
+	// for Filebase, "filebase".
 	ID   string `json:"id"`
 	Kind string `json:"kind"`
 	// Address is where it was last reached, such as a node's API URL.
