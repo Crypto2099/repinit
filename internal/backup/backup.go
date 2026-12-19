@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -298,6 +299,9 @@ func CheckFiles(m *manifest.Manifest) error {
 func sizeLimit(listed int64) int64 {
 	if listed <= 0 {
 		return 0
+	}
+	if listed > math.MaxInt64/4 {
+		return math.MaxInt64
 	}
 	return max(4*listed, 256<<20)
 }
