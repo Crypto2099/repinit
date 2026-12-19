@@ -333,7 +333,7 @@ func TestWizardDoesNotAskAboutLargeFilesWithoutServices(t *testing.T) {
 	dir := t.TempDir()
 	backedUpFolder(t, dir, bf)
 	addLargeBackup(t, dir)
-	out := run(t, Options{Dir: dir, Kubo: "none", Filebase: "none", Pinata: "none", BlockfrostURL: bf.URL}, "1\n\n")
+	out := run(t, Options{Dir: dir, Kubo: "none", Filebase: "none", Pinata: "none", BlockfrostURL: bf.URL}, "\n")
 	if strings.Contains(out, "Files over 100 MB") {
 		t.Errorf("output:\n%s", out)
 	}

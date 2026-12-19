@@ -3,6 +3,7 @@ package wizard
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,8 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/crypto2099/repinit/internal/bech32"
 	"github.com/crypto2099/repinit/internal/manifest"
 	"github.com/crypto2099/repinit/internal/testutil"
+	"github.com/crypto2099/repinit/internal/wallet"
 )
 
 // cancelling wraps a fake Koios and cancels the run on the first request.
@@ -147,7 +150,7 @@ func TestKoiosTroubleIsToldInTheWizardsWords(t *testing.T) {
 	url := srv.URL
 	srv.Close()
 	var out bytes.Buffer
-	opt := Options{Dir: t.TempDir(), Kubo: "none", Gateways: []string{}, Router: "none", KoiosURL: url, Version: "test"}
+	opt := Options{Dir: t.TempDir(), Kubo: "none", Gateways: []string{}, Router: "none", KoiosURL: url, Version: "test", KoiosBackoff: time.Millisecond}
 	err := Run(context.Background(), NewTestUI(strings.NewReader("2\n"+walletBase+"\ny\n"), &out), opt)
 	if err == nil || !strings.Contains(out.String(), "could not be reached") || strings.Contains(err.Error(), "dial") {
 		t.Errorf("%v\n%s", err, out.String())
@@ -222,5 +225,80 @@ func TestConsentNamesAKoiosToken(t *testing.T) {
 	}
 	if got := (&tokenRun{opt: Options{Gateways: []string{}, Router: "none"}}).sentTo(); got != "" {
 		t.Errorf("sentTo = %q", got)
+	}
+}
+
+// A line that is a path is a folder even when its words would be a recovery
+// phrase; the same words with no separator are refused.
+func TestAFolderNamedWithNineWordsIsNotTakenForARecoveryPhrase(t *testing.T) {
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+	named := filepath.Join(cwd, "My NFT project backup files from the old laptop drive")
+	if folderRefused(named) {
+		t.Errorf("%q refused", named)
+	}
+	var out bytes.Buffer
+	if refuseFolder(NewTestUI(strings.NewReader(""), &out), named, "Choose another.") {
+		t.Errorf("refused at the prompt:\n%s", out.String())
+	}
+	if !folderRefused("My NFT project backup files from the old laptop drive") {
+		t.Error("nine plain words with no path were not refused")
+	}
+	if !folderRefused(`C:\witch collapse practice feed shame open despair creek road xprv1abcdefghijklmnopqrstuvwxyz0123456789`) {
+		t.Error("a key in a path was not refused")
+	}
+}
+
+// scrub takes the address out of remote text whole, cut short, in capitals
+// and as the hex of its key hash.
+func TestScrubTakesEveryFormOfTheAddress(t *testing.T) {
+	in, err := wallet.ParseInput(testutil.Stake1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, data, _ := bech32.Decode(testutil.Stake1)
+	for name, text := range map[string]string{
+		"whole":   "bad address " + testutil.Stake1 + " here",
+		"capital": "bad address " + strings.ToUpper(testutil.Stake1),
+		"cut":     "bad address " + testutil.Stake1[:30] + "...",
+		"hex":     "credential " + hex.EncodeToString(data[1:]),
+		"hexfull": "header+credential " + strings.ToUpper(hex.EncodeToString(data)),
+	} {
+		got := scrub(text, in)
+		for _, bad := range []string{testutil.Stake1[:24], strings.ToUpper(testutil.Stake1[:24]), hex.EncodeToString(data[1:]), strings.ToUpper(hex.EncodeToString(data[1:]))} {
+			if strings.Contains(got, bad) {
+				t.Errorf("%s: %q still holds %q", name, got, bad)
+			}
+		}
+	}
+}
+
+// The consent names the routing service and every gateway the CIDs go to.
+func TestConsentNamesWhereTheCIDsGo(t *testing.T) {
+	var out bytes.Buffer
+	tr := &tokenRun{u: NewTestUI(strings.NewReader("n\n"), &out),
+		opt: Options{Router: "https://router.example/x", Gateways: []string{"https://gw1.example", "https://gw2.example/"}, KoiosURL: "https://koios.example/api"}}
+	in, _ := wallet.ParseInput(testutil.Stake1)
+	tr.consent(in)
+	need(t, out.String(), "to router.example, which says which IPFS nodes announce each file", "to the public gateways gw1.example and gw2.example", "never the address")
+}
+
+// A scan that cannot be written to the folder is not described as a network
+// problem.
+func TestAScanThatCannotBeSavedIsNotANetworkProblem(t *testing.T) {
+	f := testutil.NewWallet(t)
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "scan.jsonl.new"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	opt := tokenOptions(t, dir, f)
+	var out bytes.Buffer
+	err := Run(context.Background(), NewTestUI(strings.NewReader(consent), &out), opt)
+	if err == nil {
+		t.Fatalf("no error\n%s", out.String())
+	}
+	need(t, out.String(), "could not be saved in the backup folder")
+	if strings.Contains(out.String(), "internet connection") {
+		t.Errorf("a local problem was described as a network one:\n%s", out.String())
 	}
 }

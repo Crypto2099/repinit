@@ -2,8 +2,10 @@ package wizard
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/url"
 	"os"
@@ -14,8 +16,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/crypto2099/repinit/internal/backup"
+	"github.com/crypto2099/repinit/internal/bech32"
+	"github.com/crypto2099/repinit/internal/fsutil"
 	"github.com/crypto2099/repinit/internal/gateway"
 	"github.com/crypto2099/repinit/internal/koios"
+	"github.com/crypto2099/repinit/internal/kubo"
 	"github.com/crypto2099/repinit/internal/manifest"
 	"github.com/crypto2099/repinit/internal/netutil"
 	"github.com/crypto2099/repinit/internal/routing"
@@ -25,6 +31,24 @@ import (
 // historyLimit is how many mint histories a scan may read.
 const historyLimit = 50
 
+// flowSession is what the wallet flow uses of the wallet session, so a test
+// can make one step fail the way a full disk does.
+type flowSession interface {
+	Scan(ctx context.Context, c *koios.Client, so wallet.ScanOptions) (wallet.ScanResult, error)
+	ReadScan() (wallet.Counts, error)
+	Summary() wallet.TokenSummary
+	Check(ctx context.Context, co wallet.CheckOptions) error
+	Summarize(limit int64) wallet.CheckSummary
+	SummarizeFor(limit, maxFile int64) wallet.CheckSummary
+	Largest(n int, limit int64) []wallet.Big
+	Select(ctx context.Context, ch wallet.Choices) (wallet.Selection, error)
+	Space() (need, free int64, err error)
+	Backup(ctx context.Context, bo wallet.BackupOptions) (backup.Result, error)
+	NameFiles(ctx context.Context) error
+	Report(adv wallet.Advice) (string, error)
+	Outcome() wallet.Outcome
+}
+
 // tokenRun is one run of the wallet and policy mode in one folder.
 type tokenRun struct {
 	u      *UI
@@ -32,7 +56,13 @@ type tokenRun struct {
 	dir    string
 	m      *manifest.Manifest
 	logger *slog.Logger
-	sess   *wallet.Session
+	sess   flowSession
+	notes  *slowNotes
+	kc     *kubo.Client
+	prog   *checkProgress
+	sel    wallet.Selection
+	// saved says every selected file already has its CAR.
+	saved bool
 }
 
 // runTokens backs up the files of the tokens in a wallet or under a policy.
@@ -52,13 +82,17 @@ func runTokens(ctx context.Context, u *UI, opt Options, mode runMode, def string
 	defer closeLog()
 	logger.Info("start", "version", opt.Version, "dir", ch.dir, "mode", "tokens")
 
-	sess, err := wallet.OpenSession(wallet.Options{Dir: ch.dir, Manifest: ch.m}, u.out, ch.lock)
+	t := &tokenRun{u: u, opt: opt, dir: ch.dir, m: ch.m, logger: logger, notes: &slowNotes{now: opt.now}}
+	sess, err := wallet.OpenSession(t.walletOptions(ch.dir), &lineLog{logger: logger}, ch.lock)
 	if err != nil {
 		u.Say("Cannot use the folder %s: %v", ch.dir, err)
 		return err
 	}
 	defer sess.Close()
-	t := &tokenRun{u: u, opt: opt, dir: ch.dir, m: ch.m, logger: logger, sess: sess}
+	t.sess = sess
+	if opt.sessionHook != nil {
+		t.sess = opt.sessionHook(sess)
+	}
 
 	u.Heading("Step 2 of 7: the wallet or the policy")
 	in, scanAgain, err := t.chooseInput(ch.info)
@@ -72,7 +106,7 @@ func runTokens(ctx context.Context, u *UI, opt Options, mode runMode, def string
 			return err
 		}
 	}
-	return t.afterScan()
+	return t.afterScan(ctx)
 }
 
 // chooseInput settles what to back up and whether to scan it. A folder that
@@ -322,6 +356,9 @@ func (t *tokenRun) scan(ctx context.Context, in wallet.Input) error {
 	if t.opt.KoiosURL != "" {
 		c.BaseURL = t.opt.KoiosURL
 	}
+	if t.opt.KoiosBackoff > 0 {
+		c.Backoff = t.opt.KoiosBackoff
+	}
 	so := in.ScanOptions(historyLimit)
 	so.Token = t.opt.KoiosToken != ""
 	u.Say("Asking Koios for the tokens. This takes a few minutes for a large wallet or policy.")
@@ -344,19 +381,28 @@ func (t *tokenRun) scan(ctx context.Context, in wallet.Input) error {
 	return nil
 }
 
-// errInterrupted ends the run when the user interrupted the scan.
-var errInterrupted = errors.New("the scan was interrupted")
+// errInterrupted ends the run when the user interrupted a step.
+var errInterrupted = errors.New("the run was interrupted")
 
 // errScanFailed ends the run when Koios could not give the tokens. What
 // Koios said is in the log only, with the address taken out.
 var errScanFailed = errors.New("the tokens could not be read from Koios")
 
 // scrub takes the address that was sent out of remote or error text, so that
-// it reaches neither the screen nor the log whatever a server repeats.
+// it reaches neither the screen nor the log whatever a server repeats: the
+// address as sent, its first 24 characters (a server that cuts it short) and
+// the hex of the key hash it holds, in either case.
 func scrub(s string, in wallet.Input) string {
 	s = netutil.Clean(s, 400)
-	if in.Kind == wallet.InputWallet && in.Address != "" {
-		s = regexp.MustCompile(`(?i)`+regexp.QuoteMeta(in.Address)).ReplaceAllString(s, in.Short)
+	if in.Kind != wallet.InputWallet || in.Address == "" {
+		return s
+	}
+	forms := []string{in.Address, in.Address[:min(24, len(in.Address))]}
+	if _, data, err := bech32.Decode(in.Address); err == nil && len(data) > 1 {
+		forms = append(forms, hex.EncodeToString(data), hex.EncodeToString(data[1:]))
+	}
+	for _, f := range forms {
+		s = regexp.MustCompile(`(?i)`+regexp.QuoteMeta(f)).ReplaceAllString(s, in.Short)
 	}
 	return s
 }
@@ -371,11 +417,20 @@ func (t *tokenRun) scanStopped(ctx context.Context, in wallet.Input, err error) 
 	var big *koios.BodyTooLargeError
 	var slow *koios.TimeoutError
 	var he *koios.HTTPError
+	var pe *fs.PathError
+	var le *os.LinkError
 	switch {
 	case errors.Is(err, context.Canceled) || ctx.Err() != nil:
 		u.Say("The scan was interrupted and nothing more was sent. Run the program again")
 		u.Say("with the same folder to continue.")
 		return errInterrupted
+	case fsutil.IsDiskFull(err):
+		u.Say("%s", stopNote(fsutil.ErrDiskFull, t.opt.now()))
+	case errors.As(err, &pe) || errors.As(err, &le):
+		u.Say("The scan could not be saved in the backup folder. Check that the folder is")
+		u.Say("still there and can be written to, and that nothing else (a virus scanner, a")
+		u.Say("backup program) is holding its files, then run the program again with the same")
+		u.Say("folder.")
 	case errors.As(err, &rl):
 		wait := "at least a minute"
 		if rl.RetryAfter > time.Minute {
@@ -406,7 +461,7 @@ func (t *tokenRun) scanStopped(ctx context.Context, in wallet.Input, err error) 
 // afterScan reads the scan and tells the user what it holds. This is where
 // the rest of the wallet flow starts: the node question, the check and the
 // backup follow it.
-func (t *tokenRun) afterScan() error {
+func (t *tokenRun) afterScan(ctx context.Context) error {
 	u := t.u
 	counts, err := t.sess.ReadScan()
 	if err != nil {
@@ -457,14 +512,7 @@ func (t *tokenRun) afterScan() error {
 	}
 	u.Say("The full list is in %s.", filepath.Join(t.dir, "scan.txt"))
 	u.Blank()
-	return t.next()
-}
-
-// next is where the rest of the wallet flow goes.
-func (t *tokenRun) next() error {
-	t.u.Say("Looking for the files and saving them is not part of this version of the")
-	t.u.Say("program yet. The scan is kept in %s.", t.dir)
-	return nil
+	return t.next(ctx)
 }
 
 // fileExists reports whether path is a file that exists.

@@ -78,6 +78,24 @@ type Options struct {
 	// FastGateways takes the pause between requests out of every gateway
 	// client, for tests.
 	FastGateways bool
+	// KoiosBackoff, if set, replaces the first pause before a Koios call is
+	// tried again after a network error, for tests.
+	KoiosBackoff time.Duration
+	// Other answers the question about references outside image, files and
+	// logo in advance: "none", "all", or the name of a file of references.
+	// Empty asks.
+	Other string
+	// FreeSpace, if set, replaces the reading of the disk's free space,
+	// for tests.
+	FreeSpace func(dir string) (uint64, error)
+	// FileSystem, if set, replaces the reading of the file system the backup
+	// folder is on, for tests.
+	FileSystem func(dir string) string
+	// sessionHook, if set, wraps the wallet session, for tests.
+	sessionHook func(*wallet.Session) flowSession
+	// CheckIdle, if set, replaces how long the check waits for a block, for
+	// tests.
+	CheckIdle time.Duration
 }
 
 // LogFileName is the log's name inside the working folder.
@@ -642,15 +660,57 @@ func checkSpace(u *UI, dir string, m *manifest.Manifest) error {
 // chooseKubo connects to the user's node, if they have one. declined is set
 // when a node was found on this computer and the user chose not to use it.
 func chooseKubo(ctx context.Context, u *UI, given, local string, logger *slog.Logger) (kc *kubo.Client, declined bool, err error) {
+	return chooseNode(ctx, u, given, local, logger, blockfrostNodeWords)
+}
+
+// nodeWords is what the node question says about what the program does with
+// the user's node, which differs between the two flows.
+type nodeWords struct {
+	// intro is said before the node is looked for.
+	intro []string
+	// absent is said when no node is running on this computer.
+	absent []string
+}
+
+var blockfrostNodeWords = nodeWords{
+	intro: []string{
+		"If you run your own IPFS node (Kubo, or IPFS Desktop, which runs Kubo), this",
+		"program can use it twice: to search the IPFS network for files the public",
+		"gateways cannot find, and, after the backup, to pin your files on it.",
+	},
+	absent: []string{
+		"No IPFS node is running on this computer. This is optional: say no if you",
+		"do not run one. Step 5 says how to set one up, and waits while you do.",
+	},
+}
+
+var tokenNodeWords = nodeWords{
+	intro: []string{
+		"If you run your own IPFS node (Kubo, or IPFS Desktop, which runs Kubo), this",
+		"program can ask it for files the public gateways cannot find. Two things to",
+		"know before you say yes:",
+		"  - A file your node finds stays pinned on it and takes space there, as much as",
+		"    the file itself. This program unpins and deletes nothing on your node.",
+		"  - A node tells the IPFS network which files it has, so anyone who asks for one",
+		"    of these files can learn your node's address.",
+		"This version does not pin these files on any other service.",
+	},
+	absent: []string{
+		"No IPFS node is running on this computer. This is optional: say no if you",
+		"do not run one.",
+	},
+}
+
+func chooseNode(ctx context.Context, u *UI, given, local string, logger *slog.Logger, w nodeWords) (kc *kubo.Client, declined bool, err error) {
 	if strings.EqualFold(given, "none") {
 		u.Say("Not using an IPFS node.")
 		return nil, false, nil
 	}
 	addr := given
 	if addr == "" {
-		u.Say("If you run your own IPFS node (Kubo, or IPFS Desktop, which runs Kubo), this")
-		u.Say("program can use it twice: to search the IPFS network for files the public")
-		u.Say("gateways cannot find, and, after the backup, to pin your files on it.")
+		for _, l := range w.intro {
+			u.Say("%s", l)
+		}
 		if v, found := detectNode(ctx, local); found {
 			if v != "" {
 				u.Say("Found an IPFS node on this computer (Kubo %s).", v)
@@ -667,8 +727,9 @@ func chooseKubo(ctx context.Context, u *UI, given, local string, logger *slog.Lo
 			}
 			addr = local
 		} else {
-			u.Say("No IPFS node is running on this computer. This is optional: say no if you")
-			u.Say("do not run one. Step 5 says how to set one up, and waits while you do.")
+			for _, l := range w.absent {
+				u.Say("%s", l)
+			}
 			yes, err := u.YesNo("Use an IPFS node on another machine?", false)
 			if err != nil || !yes {
 				return nil, false, err
@@ -947,7 +1008,7 @@ func humanBytes(n int64) string {
 // must not make a folder of: one of its secrets, a recovery phrase or key, or
 // a wallet address or policy ID, unless a folder of that name already exists.
 func folderRefused(dir string) bool {
-	if wallet.ScreenSecret(dir) != wallet.ScreenedNothing {
+	if screenFolder(dir) != wallet.ScreenedNothing {
 		return true
 	}
 	if !existingFolder(dir) {
@@ -956,6 +1017,21 @@ func folderRefused(dir string) bool {
 		}
 	}
 	return secretShape(dir) != notASecret && !existingHexFolder(dir)
+}
+
+// screenFolder screens a line typed as a folder for a recovery phrase or a
+// key. A line with a path separator or a drive letter is a path: nine plain
+// words in a folder's name are not taken for a recovery phrase, which never
+// holds one.
+func screenFolder(dir string) wallet.Screened {
+	k := wallet.ScreenSecret(dir)
+	if k == wallet.ScreenedPhrase {
+		d := strings.TrimSpace(dir)
+		if strings.ContainsAny(d, `/\`) || (len(d) > 1 && d[1] == ':') {
+			return wallet.ScreenedNothing
+		}
+	}
+	return k
 }
 
 // existingFolder reports whether dir names a folder that already exists.
@@ -967,7 +1043,7 @@ func existingFolder(dir string) bool {
 // refuseFolder says why a line cannot be a folder, in words that never repeat
 // it, and reports whether it did.
 func refuseFolder(u *UI, dir, then string) bool {
-	switch wallet.ScreenSecret(dir) {
+	switch screenFolder(dir) {
 	case wallet.ScreenedPhrase:
 		u.Say("That looks like a recovery phrase, not a folder, so it was not used or saved.")
 		u.Say("This program never needs a recovery phrase or any key. %s", then)

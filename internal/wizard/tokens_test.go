@@ -63,7 +63,7 @@ func TestWalletModeScansAndRecordsTheFolder(t *testing.T) {
 		"Go ahead? [y/n]",
 		"Found 11 tokens from 3 policies.",
 		"Tokens with files on IPFS: 8 (2 different files)",
-		"Looking for the files and saving them is not part",
+		"There is nowhere to look for the files",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)

@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/crypto2099/repinit/internal/wallet"
 	"github.com/crypto2099/repinit/internal/wizard"
 )
 
@@ -28,6 +29,7 @@ func main() {
 		gateways    = flag.String("gateways", "", `comma-separated trustless gateway URLs, or "none"`)
 		concurrency = flag.Int("concurrency", 4, "how many files to work on at once")
 		reverify    = flag.Bool("reverify", false, "re-check every existing backup and redo any that fail, and pin and check every file again where it is pinned")
+		other       = flag.String("other", "", `wallet and policy backups: "none", "all", or a file of references (one per line, as others.csv lists them) to save besides the images, files and logos (asked if not given)`)
 		noWait      = flag.Bool("no-wait", false, "do not wait for Enter before closing")
 		showVersion = flag.Bool("version", false, "print the version and exit")
 	)
@@ -47,6 +49,13 @@ func main() {
 		os.Exit(2)
 	}
 
+	if *other != "" {
+		if _, err := wallet.OtherChoice(*other); err != nil {
+			fmt.Fprintln(os.Stderr, "-other:", err)
+			os.Exit(2)
+		}
+	}
+
 	opt := wizard.Options{
 		Dir:           *dir,
 		Kubo:          *kuboAddr,
@@ -61,6 +70,8 @@ func main() {
 		BlockfrostURL: os.Getenv("REPINIT_BLOCKFROST_URL"),
 		KoiosURL:      os.Getenv("REPINIT_KOIOS_URL"),
 		KoiosToken:    strings.TrimSpace(os.Getenv("REPINIT_KOIOS_TOKEN")),
+		Router:        strings.TrimSpace(os.Getenv("REPINIT_ROUTER_URL")),
+		Other:         strings.TrimSpace(*other),
 	}
 	switch g := strings.TrimSpace(*gateways); {
 	case g == "":
