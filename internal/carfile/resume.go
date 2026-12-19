@@ -62,12 +62,13 @@ func (w *Walker) FirstMissing() (missing cid.Cid, complete bool, err error) {
 // root, walking over both stores together and passing over a block neither
 // holds, so blocks after a gap are still found. Blocks of from that the DAG
 // under root does not contain are left behind. It returns the number of
-// blocks copied and the store copied into. held may be nil: open is then
+// blocks copied, the number of blocks of the DAG that from held, new to held
+// or not, and the store copied into. held may be nil: open is then
 // called, once, before the first block is copied, and its store is returned,
 // so that a request that brings nothing of the DAG costs no file. A block
 // goes into held only through Put, which checks it against its CID.
-func CopyReachable(root cid.Cid, from, held *Store, open func() (*Store, error)) (*Store, int, error) {
-	copied := 0
+func CopyReachable(root cid.Cid, from, held *Store, open func() (*Store, error)) (*Store, int, int, error) {
+	copied, found := 0, 0
 	seen := map[string]bool{}
 	stack := []cid.Cid{root}
 	for len(stack) > 0 {
@@ -81,13 +82,19 @@ func CopyReachable(root cid.Cid, from, held *Store, open func() (*Store, error))
 		var err error
 		switch {
 		case held != nil && held.Has(c):
+			if from.Has(c) && !isIdentity(c) {
+				found++
+			}
 			data, err = held.Get(c)
 		case from.Has(c):
+			if !isIdentity(c) {
+				found++
+			}
 			data, err = from.Get(c)
 			if err == nil && !isIdentity(c) {
 				if held == nil {
 					if held, err = open(); err != nil {
-						return nil, copied, err
+						return nil, copied, found, err
 					}
 				}
 				if err = held.Put(c, data); err == nil {
@@ -98,17 +105,17 @@ func CopyReachable(root cid.Cid, from, held *Store, open func() (*Store, error))
 			continue // missing from both: the DAG goes on past it
 		}
 		if err != nil {
-			return held, copied, err
+			return held, copied, found, err
 		}
 		links, err := Links(c, data)
 		if err != nil {
-			return held, copied, err
+			return held, copied, found, err
 		}
 		for i := len(links) - 1; i >= 0; i-- {
 			stack = append(stack, links[i])
 		}
 	}
-	return held, copied, nil
+	return held, copied, found, nil
 }
 
 // NewSpoolOnFile makes a spool of an already open file, which Close closes

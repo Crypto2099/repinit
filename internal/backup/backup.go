@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ipfs/go-cid"
+	mh "github.com/multiformats/go-multihash"
 
 	"github.com/crypto2099/repinit/internal/blockfrost"
 	"github.com/crypto2099/repinit/internal/carfile"
@@ -459,7 +460,7 @@ func (r *runner) one(ctx context.Context, c string, sources []Source, kind passK
 		var detail string
 		var err error
 		shared := false
-		if f, ok := s.(Filler); ok && r.cfg.Resume {
+		if f, ok := s.(Filler); ok && r.cfg.Resume && id.Prefix().MhType != mh.IDENTITY {
 			if err = r.fillSource(ctx, id, c, s, f, kind); err == nil {
 				st, shared = r.state(c).spool, true
 			}

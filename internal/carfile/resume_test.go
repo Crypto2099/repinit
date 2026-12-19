@@ -1,7 +1,9 @@
 package carfile_test
 
 import (
+	"bytes"
 	"errors"
+	"io"
 	"os"
 	"runtime"
 	"testing"
@@ -155,7 +157,7 @@ func TestCopyReachableKeepsOnlyTheDAGAndPassesGaps(t *testing.T) {
 		opened++
 		return carfile.NewSpool(t.TempDir())
 	}
-	held, n, err := carfile.CopyReachable(root, from, nil, open)
+	held, n, _, err := carfile.CopyReachable(root, from, nil, open)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,12 +169,12 @@ func TestCopyReachableKeepsOnlyTheDAGAndPassesGaps(t *testing.T) {
 		t.Fatal("the copy holds a block outside the DAG, or lacks one past the gap")
 	}
 	// Again: nothing new.
-	held, n, err = carfile.CopyReachable(root, from, held, open)
-	if err != nil || n != 0 || opened != 1 {
-		t.Fatalf("second copy: %d, %v, opened %d", n, err, opened)
+	held, n, found, err := carfile.CopyReachable(root, from, held, open)
+	if err != nil || n != 0 || found != 9 || opened != 1 {
+		t.Fatalf("second copy: %d new, %d found, %v, opened %d", n, found, err, opened)
 	}
 	// Nothing of the DAG in the answer: no store is opened.
-	held2, n, err := carfile.CopyReachable(root, spoolOf(t, d, other), nil, open)
+	held2, n, _, err := carfile.CopyReachable(root, spoolOf(t, d, other), nil, open)
 	if err != nil || n != 0 || held2 != nil || opened != 1 {
 		t.Fatalf("unrelated answer: %d, %v, %v, opened %d", n, err, held2, opened)
 	}
@@ -181,7 +183,7 @@ func TestCopyReachableKeepsOnlyTheDAGAndPassesGaps(t *testing.T) {
 func TestCopyReachableStopsAtTheLimit(t *testing.T) {
 	d, root, leaves := twentyLeaves(t)
 	from := spoolOf(t, d, append([]cid.Cid{root}, leaves...)...)
-	held, n, err := carfile.CopyReachable(root, from, nil, func() (*carfile.Store, error) {
+	held, n, _, err := carfile.CopyReachable(root, from, nil, func() (*carfile.Store, error) {
 		s, err := carfile.NewSpool(t.TempDir())
 		if err == nil {
 			s.SetLimit(5000)
@@ -212,5 +214,46 @@ func TestSpoolOnAFileThatCannotBeWrittenFailsPut(t *testing.T) {
 	blk := merkledag.NewRawNode([]byte("abc"))
 	if err := s.Put(blk.Cid(), blk.RawData()); err == nil {
 		t.Fatal("Put succeeded")
+	}
+}
+
+// A stream that ends cleanly anywhere inside a section is an unexpected
+// end, never a plain EOF; between sections it is a clean end.
+func TestReadCAREndInsideASectionIsUnexpected(t *testing.T) {
+	d := testutil.NewMemDAG()
+	root := testutil.ImportFile(t, d, testutil.RandomBytes(21, 2500), testutil.Params{ChunkSize: 1000, MaxLinks: 174})
+	full := testutil.CAR(t, d, root)
+	clean := 0
+	for n := 1; n < len(full); n++ {
+		s, _ := carfile.NewSpool(t.TempDir())
+		err := carfile.ReadCAR(bytes.NewReader(full[:n]), s, root)
+		s.Close()
+		switch {
+		case err == nil:
+			clean++
+		case errors.Is(err, io.ErrUnexpectedEOF):
+		case n < 12: // inside the header
+		default:
+			t.Fatalf("cut at %d of %d: %v", n, len(full), err)
+		}
+	}
+	if clean < 2 || clean > 5 {
+		t.Fatalf("%d clean ends", clean)
+	}
+}
+
+// A source that offers the same block over and over is stopped by the
+// limit, which counts what is offered.
+func TestSpoolLimitCountsRepeatedBlocks(t *testing.T) {
+	blk := merkledag.NewRawNode(bytes.Repeat([]byte("x"), 100_000))
+	s, _ := carfile.NewSpool(t.TempDir())
+	defer s.Close()
+	s.SetLimit(200_000)
+	var err error
+	for i := 0; i < 1000 && err == nil; i++ {
+		err = s.Put(blk.Cid(), blk.RawData())
+	}
+	if !errors.Is(err, carfile.ErrSpoolFull) || s.Len() != 1 {
+		t.Fatalf("err = %v, %d blocks", err, s.Len())
 	}
 }

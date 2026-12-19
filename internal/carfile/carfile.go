@@ -87,8 +87,21 @@ type Store struct {
 	keep  bool // Close leaves the file in place
 	end   int64
 	limit int64
+	recv  int64 // bytes of every block offered to Put, repeats included
 	index map[string]span
 }
+
+// recvSlack is how much more than its limit a spool is offered, counting
+// blocks it already holds, before Put refuses: a source may repeat a few
+// blocks, but not without end.
+const recvSlack = 4 << 20
+
+// Bytes is the size of the blocks held.
+func (s *Store) Bytes() int64 { return s.end }
+
+// Received is the number of bytes of blocks offered to Put and verified,
+// whether held already or not.
+func (s *Store) Received() int64 { return s.recv }
 
 // SetLimit caps the bytes a spool will accept, so a source that sends
 // endless or unrelated blocks cannot fill the disk. Zero means no cap.
@@ -126,6 +139,12 @@ func (s *Store) Put(c cid.Cid, data []byte) error {
 	}
 	if err := VerifyBlock(c, data); err != nil {
 		return err
+	}
+	// Every byte offered counts, repeats too, so a source that sends one
+	// block over and over is stopped like one that sends many.
+	s.recv += int64(len(data))
+	if s.limit > 0 && s.recv > s.limit+recvSlack {
+		return fmt.Errorf("%w (more than %d bytes sent)", ErrSpoolFull, s.limit+recvSlack)
 	}
 	key := string(c.Hash())
 	if _, ok := s.index[key]; ok {
@@ -231,6 +250,11 @@ func (cr *carReader) next() (cid.Cid, int, error) {
 	}
 	cidLen, c, err := cid.CidFromReader(cr)
 	if err != nil {
+		// The section's length has been read, so an end of stream here is
+		// the end of a section, not of the CAR.
+		if errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+			err = io.ErrUnexpectedEOF
+		}
 		return cid.Undef, 0, fmt.Errorf("reading CID in CAR section: %w", err)
 	}
 	if uint64(cidLen) > n {
@@ -281,6 +305,9 @@ func readBlocks(cr *carReader, s *Store) error {
 		}
 		data := make([]byte, n)
 		if _, err := io.ReadFull(cr, data); err != nil {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
 			return fmt.Errorf("reading block %s: %w", c, err)
 		}
 		if err := s.Put(c, data); err != nil {

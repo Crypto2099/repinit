@@ -57,6 +57,7 @@ type cidState struct {
 	walker   *carfile.Walker
 	asked    map[string]int // requests made to each source
 	requests int
+	read     int64    // bytes read for this CID in the run, by every request
 	errRun   int      // requests in a row that ended in an error
 	gave     []string // sources that gave blocks, in the order they did
 }
@@ -141,7 +142,7 @@ type incompleteError struct {
 func (e *incompleteError) Unwrap() error { return e.cause }
 
 func (e *incompleteError) Error() string {
-	cause := "the gateway's answer held no more of this file"
+	cause := "the source's answer held no more of this file"
 	if e.cause != nil {
 		cause = e.cause.Error()
 	}
@@ -192,12 +193,11 @@ func (r *runner) fillSource(ctx context.Context, root cid.Cid, c string, s Sourc
 			return err
 		}
 		if done {
-			stt.noteSource(name)
 			return nil
 		}
 		n := stt.asked[name]
 		switch {
-		case stt.requests >= maxRequests:
+		case stt.requests >= maxRequests || (r.limits[c] > 0 && stt.read > readBudget(r.limits[c])):
 			return stt.incomplete(last, missing, false)
 		case kind == passFirst && n >= firstPassRequests:
 			return stt.incomplete(last, missing, true)
@@ -210,7 +210,7 @@ func (r *runner) fillSource(ctx context.Context, root cid.Cid, c string, s Sourc
 		}
 		stt.asked[name]++
 		stt.requests++
-		got, err := r.fillOnce(ctx, f, target, c, stt)
+		got, found, err := r.fillOnce(ctx, f, target, c, stt)
 		if got > 0 {
 			stt.noteSource(name)
 		}
@@ -220,14 +220,27 @@ func (r *runner) fillSource(ctx context.Context, root cid.Cid, c string, s Sourc
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		// A request that brought the last blocks has finished the DAG,
+		// whatever else it ended in.
+		if got > 0 {
+			if _, done, ferr := stt.firstMissing(root); ferr == nil && done {
+				return nil
+			}
+		}
 		if err != nil {
 			stt.errRun++
 			last = err
 		} else {
 			stt.errRun = 0
 		}
-		if errors.Is(err, gateway.ErrLimited) || errors.Is(err, carfile.ErrSpoolFull) {
+		if errors.Is(err, gateway.ErrLimited) || errors.Is(err, carfile.ErrSpoolFull) || isBadAnswer(err) {
 			return stt.incomplete(err, missing, false)
+		}
+		// The first request to a source asks for the whole DAG, and may
+		// only repeat blocks an earlier source gave. That is not the end:
+		// the source is asked for the blocks still missing.
+		if got == 0 && n == 0 && found > 0 {
+			continue
 		}
 		if got == 0 {
 			return stt.incomplete(err, missing, false)
@@ -240,19 +253,28 @@ func (r *runner) fillSource(ctx context.Context, root cid.Cid, c string, s Sourc
 // copied, with the error that ended the request: blocks before a break are
 // kept. Blocks outside the DAG count for nothing and use none of the CID's
 // limit.
-func (r *runner) fillOnce(ctx context.Context, f Filler, target cid.Cid, c string, stt *cidState) (int, error) {
+func (r *runner) fillOnce(ctx context.Context, f Filler, target cid.Cid, c string, stt *cidState) (int, int, error) {
 	limit := r.limits[c]
 	scratch, err := newSpool(r.tmpDir)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	defer scratch.Close()
-	scratch.SetLimit(limit)
-	ferr := f.Fill(ctx, target, scratch)
-	if ferr != nil && (blockfrost.IsStop(ferr) || isDiskFull(ferr)) || ctx.Err() != nil {
-		return 0, ferr
+	// What the CID already holds counts against its limit, and so does
+	// everything a request is sent, repeats and unrelated blocks included.
+	if limit > 0 {
+		left := limit
+		if stt.spool != nil {
+			left -= stt.spool.Bytes()
+		}
+		scratch.SetLimit(max(left, 1))
 	}
-	held, n, cerr := carfile.CopyReachable(target, scratch, stt.spool, func() (*carfile.Store, error) {
+	ferr := f.Fill(ctx, target, scratch)
+	stt.read += scratch.Received()
+	if ferr != nil && (blockfrost.IsStop(ferr) || isDiskFull(ferr)) || ctx.Err() != nil {
+		return 0, 0, ferr
+	}
+	held, n, found, cerr := carfile.CopyReachable(target, scratch, stt.spool, func() (*carfile.Store, error) {
 		sp, err := newSpool(r.tmpDir)
 		if err == nil {
 			sp.SetLimit(limit)
@@ -266,7 +288,7 @@ func (r *runner) fillOnce(ctx context.Context, f Filler, target cid.Cid, c strin
 	if cerr != nil && (ferr == nil || isDiskFull(cerr)) {
 		ferr = cerr
 	}
-	return n, ferr
+	return n, found, ferr
 }
 
 func rootOf(c string) cid.Cid { return cid.MustParse(c) }
@@ -274,3 +296,17 @@ func rootOf(c string) cid.Cid { return cid.MustParse(c) }
 // sourceNames is the source recorded for a CID that came from several
 // sources' blocks.
 func (s *cidState) sourceNames() string { return strings.Join(s.gave, ", ") }
+
+// readBudget is the most bytes all the requests for one CID may read in a
+// run: twice its limit, with room for the repeats a source may send.
+func readBudget(limit int64) int64 { return 2*limit + 8<<20 }
+
+// isBadAnswer reports whether err says the source sent something that is
+// not the DAG asked for: a block that does not match its CID or is too
+// large, a CAR for another root, or not a CAR. A source that does that is
+// not trusted for the rest of the CID, as ReadCAR does not trust it.
+func isBadAnswer(err error) bool {
+	return errors.Is(err, carfile.ErrHashMismatch) || errors.Is(err, carfile.ErrBlockTooLarge) ||
+		errors.Is(err, carfile.ErrWrongRoot) || errors.Is(err, carfile.ErrNotCARv1) ||
+		errors.Is(err, gateway.ErrNotCAR)
+}

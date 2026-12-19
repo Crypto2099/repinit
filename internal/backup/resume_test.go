@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ipfs/go-cid"
+	mh "github.com/multiformats/go-multihash"
 
 	"github.com/crypto2099/repinit/internal/backup"
 	"github.com/crypto2099/repinit/internal/carfile"
@@ -456,5 +457,161 @@ func TestLimitGivesEachCIDItsOwnCap(t *testing.T) {
 	}
 	if backupOf(m, a).Status != manifest.BackupFailed || backupOf(m, b).Status != manifest.BackupOK {
 		t.Fatalf("a: %+v, b: %+v", backupOf(m, a), backupOf(m, b))
+	}
+}
+
+// Two gateways that both cut every answer, the first lacking a block the
+// second has: the second's whole-file answer repeats only blocks that are
+// kept, and it is still asked for the blocks that are missing.
+func TestResumeSecondCuttingGatewayIsAskedForTheMissingBlocks(t *testing.T) {
+	d := testutil.NewMemDAG()
+	root, all := flatFile(t, d, 11)
+	a := newCutGW(t, d)
+	a.lacks[all[4].String()] = true
+	b := newCutGW(t, d)
+	b.cutAfter = 3
+	m := pinned(t, root)
+	res, _ := run(t, m, backup.Config{Sources: []backup.Source{a.source(), b.source()}, Resume: true})
+	if res.BackedUp != 1 {
+		t.Fatalf("%+v; b was asked %v", res, b.requests())
+	}
+	allBackedUp(t, m, []string{root.String()})
+	if r := b.requests(); len(r) < 2 || r[0] != root.String() || r[1] == root.String() {
+		t.Fatalf("b was asked %v", r)
+	}
+}
+
+// A block that does not match its CID ends the loop for that source, and the
+// reason recorded is the corruption, with Resume as without it.
+func TestResumeCorruptBlockEndsTheSourceAndIsTheReason(t *testing.T) {
+	d := testutil.NewMemDAG()
+	root, _ := flatFile(t, d, 12)
+	var mu sync.Mutex
+	n := 0
+	bad := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		n++
+		mu.Unlock()
+		b := testutil.CAR(t, d, cid.MustParse(strings.TrimPrefix(r.URL.Path, "/ipfs/")))
+		b[len(b)-5] ^= 1
+		rw.Header().Set("Content-Type", "application/vnd.ipld.car")
+		rw.Write(b)
+	}))
+	defer bad.Close()
+	for _, resume := range []bool{false, true} {
+		mu.Lock()
+		n = 0
+		mu.Unlock()
+		m := pinned(t, root)
+		gc := gateway.New(bad.URL)
+		gc.Pace, gc.Backoff = 0, 0
+		res, _ := run(t, m, backup.Config{Sources: []backup.Source{backup.GatewaySource{G: gc}}, Resume: resume})
+		if res.Failed != 1 || n != 1 {
+			t.Fatalf("resume %v: %+v after %d requests", resume, res, n)
+		}
+		if !strings.Contains(backupOf(m, root.String()).Attempts[0].Error, "does not match") {
+			t.Fatalf("resume %v: attempts %+v", resume, backupOf(m, root.String()).Attempts)
+		}
+	}
+}
+
+// A CID whose hash is the identity carries its data inline, and is backed up
+// with Resume as without it.
+func TestResumeIdentityCIDIsBackedUp(t *testing.T) {
+	d := testutil.NewMemDAG()
+	id, err := cid.Prefix{Version: 1, Codec: cid.Raw, MhType: mh.IDENTITY, MhLength: -1}.Sum([]byte("inline"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Content-Type", "application/vnd.ipld.car; version=1")
+		rw.Write(testutil.CARWith(t, d, []cid.Cid{id}))
+	}))
+	defer srv.Close()
+	for _, resume := range []bool{false, true} {
+		m := pinned(t, id)
+		gc := gateway.New(srv.URL)
+		gc.Pace, gc.Backoff = 0, 0
+		res, _ := run(t, m, backup.Config{Sources: []backup.Source{backup.GatewaySource{G: gc}}, Resume: resume})
+		if res.BackedUp != 1 {
+			t.Fatalf("resume %v: %+v, %+v", resume, res, backupOf(m, id.String()))
+		}
+	}
+}
+
+// A gateway that repeats one valid block without end is stopped by the
+// CID's limit, counting what it sends and not what is new, in a bounded
+// time and with a bounded read; with Resume the CID's total read is bounded
+// too.
+func TestResumeRepeatedBlocksAreBounded(t *testing.T) {
+	d := testutil.NewMemDAG()
+	root, all := flatFile(t, d, 13)
+	var mu sync.Mutex
+	var sent int64
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		c := cid.MustParse(strings.TrimPrefix(r.URL.Path, "/ipfs/"))
+		rw.Header().Set("Content-Type", "application/vnd.ipld.car; version=1")
+		hdr := testutil.CARWith(t, d, []cid.Cid{c}) // header only
+		rw.Write(hdr)
+		one := testutil.CARWith(t, d, []cid.Cid{c}, all[1])
+		sec := one[len(hdr):]
+		for i := 0; i < 20000; i++ {
+			if _, err := rw.Write(sec); err != nil {
+				return
+			}
+			mu.Lock()
+			sent += int64(len(sec))
+			mu.Unlock()
+		}
+	}))
+	defer srv.Close()
+	for _, resume := range []bool{false, true} {
+		mu.Lock()
+		sent = 0
+		mu.Unlock()
+		gc := gateway.New(srv.URL)
+		gc.Pace, gc.Backoff = 0, 0
+		m := pinned(t, root)
+		m.Update(func(m *manifest.Manifest) error { m.Get(root.String()).Size = 20_000; return nil })
+		res, _ := run(t, m, backup.Config{
+			Sources: []backup.Source{backup.GatewaySource{G: gc}}, Resume: resume,
+			Limit: func(*manifest.Pin) int64 { return 100_000 },
+		})
+		mu.Lock()
+		got := sent
+		mu.Unlock()
+		if res.Failed != 1 || got > 8<<20 {
+			t.Fatalf("resume %v: %+v, the gateway sent %d bytes", resume, res, got)
+		}
+	}
+}
+
+// A request that brings the last blocks finishes the DAG even when it then
+// ends in an error, and the source that sent them is the one named.
+func TestResumeLastBlocksThenAnErrorStillFinish(t *testing.T) {
+	d := testutil.NewMemDAG()
+	root, all := flatFile(t, d, 14)
+	// All 21 blocks, then a block of another file past a small limit.
+	extra := testutil.ImportFile(t, d, testutil.RandomBytes(140, 3000), testutil.Params{ChunkSize: 1000, MaxLinks: 174})
+	var ex []cid.Cid
+	carfile.Walk(extra, d, func(c cid.Cid, _ []byte) error { ex = append(ex, c); return nil })
+	a := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Content-Type", "application/vnd.ipld.car; version=1")
+		rw.Write(testutil.CARWith(t, d, []cid.Cid{root}, append(append([]cid.Cid{}, all...), ex...)...))
+	}))
+	defer a.Close()
+	b := newCutGW(t, d)
+	gc := gateway.New(a.URL)
+	gc.Pace, gc.Backoff = 0, 0
+	m := pinned(t, root)
+	res, _ := run(t, m, backup.Config{
+		Sources: []backup.Source{backup.GatewaySource{G: gc}, b.source()}, Resume: true,
+		Limit: func(*manifest.Pin) int64 { return 20_000 + 5000 },
+	})
+	if res.BackedUp != 1 || len(b.requests()) != 0 {
+		t.Fatalf("%+v; the second gateway was asked %v", res, b.requests())
+	}
+	if src := backupOf(m, root.String()).Source; strings.Contains(src, strings.TrimPrefix(b.srv.URL, "http://")) {
+		t.Fatalf("source %q names a gateway that was never asked", src)
 	}
 }
