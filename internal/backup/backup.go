@@ -47,6 +47,14 @@ type Config struct {
 	// MaxBytes, if above zero, caps the bytes accepted for any one CID,
 	// whatever size its pin records: a root block can understate its DAG.
 	MaxBytes int64
+	// Limit, if set, gives each CID its own cap on the bytes accepted, in
+	// place of MaxBytes. Zero from it means no cap of its own. A cap never
+	// raises what the pin's listed size allows.
+	Limit func(p *manifest.Pin) int64
+	// Resume keeps the verified blocks of a transfer that broke off, and
+	// asks the source again for the first block that is missing, instead of
+	// starting over. It applies to sources that are Fillers.
+	Resume bool
 	// OnEvent, if set, is called for progress. Calls are serialized.
 	OnEvent func(Event)
 }
@@ -130,14 +138,19 @@ func Run(ctx context.Context, m *manifest.Manifest, cfg Config) (Result, error) 
 				other = append(other, p.CID)
 			}
 			limits[p.CID] = sizeLimit(p.Size)
-			if cfg.MaxBytes > 0 && (limits[p.CID] == 0 || limits[p.CID] > cfg.MaxBytes) {
-				limits[p.CID] = cfg.MaxBytes
+			cap := cfg.MaxBytes
+			if cfg.Limit != nil {
+				cap = cfg.Limit(p)
+			}
+			if cap > 0 && (limits[p.CID] == 0 || limits[p.CID] > cap) {
+				limits[p.CID] = cap
 			}
 		}
 	})
 	todo := append(pinned, other...)
 
 	r := &runner{m: m, cfg: cfg, tmpDir: tmpDir, breakers: map[string]*breaker{}, limits: limits}
+	defer r.dropAll()
 	var limiting []limited
 	for _, s := range cfg.Sources {
 		r.breakers[s.Name()] = &breaker{}
@@ -295,6 +308,7 @@ type runner struct {
 	tmpDir   string
 	breakers map[string]*breaker
 	cancel   context.CancelFunc
+	st       states
 
 	mu      sync.Mutex
 	stopErr error
@@ -441,17 +455,32 @@ func (r *runner) one(ctx context.Context, c string, sources []Source, kind passK
 			unanswered = append(unanswered, s)
 			continue
 		}
-		st, detail, err := s.Fetch(ctx, id, r.tmpDir, r.limits[c])
+		var st *carfile.Store
+		var detail string
+		var err error
+		shared := false
+		if f, ok := s.(Filler); ok && r.cfg.Resume {
+			if err = r.fillSource(ctx, id, c, s, f, kind); err == nil {
+				st, shared = r.state(c).spool, true
+			}
+		} else {
+			st, detail, err = s.Fetch(ctx, id, r.tmpDir, r.limits[c])
+		}
 		if err == nil {
 			var stats carfile.Stats
 			stats, err = writeVerified(carAbs, id, st)
-			st.Close()
+			src := s.Name()
+			if shared {
+				src = r.state(c).sourceNames()
+			} else {
+				st.Close()
+			}
 			if err == nil {
 				b.success()
-				src := s.Name()
 				if detail != "" {
 					src += ": " + detail
 				}
+				r.drop(c)
 				if err := r.recordOK(c, src, carRel, stats, attempts, !firstPass); err != nil {
 					r.stop(err)
 					return outAbandoned, nil
@@ -472,7 +501,7 @@ func (r *runner) one(ctx context.Context, c string, sources []Source, kind passK
 		}
 		attempts = append(attempts, manifest.Attempt{Source: s.Name(), Error: oneLine(err)})
 		switch {
-		case kind == passFirst && errors.Is(err, gateway.ErrLimited):
+		case kind == passFirst && (errors.Is(err, gateway.ErrLimited) || isResumable(err)):
 			unanswered = append(unanswered, s)
 		case kind == passAgain && errors.Is(err, gateway.ErrLimited) && !errors.Is(err, gateway.ErrNotAsked):
 			unanswered = append(unanswered, s)
@@ -482,6 +511,10 @@ func (r *runner) one(ctx context.Context, c string, sources []Source, kind passK
 		if firstPass && s.Networked() && !errors.Is(err, gateway.ErrNotAsked) && b.failure(r.cfg.SetAsideAfter) {
 			r.emit(Event{Kind: EvSetAside, Source: s.Name()})
 		}
+	}
+	// What is kept for a CID that no later pass will ask for is no use.
+	if len(unanswered) == 0 {
+		r.drop(c)
 	}
 	if err := r.recordFailed(c, attempts, !firstPass); err != nil {
 		r.stop(err)
