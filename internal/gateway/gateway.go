@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -615,5 +616,30 @@ func statusError(resp *http.Response) error {
 			msg += ": " + s
 		}
 	}
-	return errors.New(msg)
+	return &httpError{code: code, msg: msg}
+}
+
+// httpError is an unsuccessful answer, with its status.
+type httpError struct {
+	code int
+	msg  string
+}
+
+func (e *httpError) Error() string { return e.msg }
+
+// IsUnavailable reports whether err says the gateway could not be asked or
+// had no working answer, which says nothing about the content: no
+// connection, or a server error other than 504 (a gateway that timed out
+// looking for content is the answer "not found in time"). A request that
+// ran out of time or was cancelled is not unavailability.
+func IsUnavailable(err error) bool {
+	var he *httpError
+	if errors.As(err, &he) {
+		return he.code >= 500 && he.code != http.StatusGatewayTimeout
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return !ue.Timeout() && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+	}
+	return false
 }

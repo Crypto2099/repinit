@@ -32,7 +32,7 @@ type CheckEvent struct {
 	Done, Total int
 	Root, Path  string
 	Found       bool
-	// Limited says the gateways refused for coming too soon.
+	// Limited says a gateway refused for coming too soon or could not be reached.
 	Limited   bool
 	PathError string
 	Kind      string

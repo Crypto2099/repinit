@@ -21,6 +21,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -77,6 +78,9 @@ type checkAttempt struct {
 	Block   string `json:"block"`
 	Error   string `json:"error"`
 	Limited bool   `json:"limited,omitempty"`
+	// Unavailable says the gateway could not be reached or answered with a
+	// server error, which says nothing about the block.
+	Unavailable bool `json:"unavailable,omitempty"`
 }
 
 // blockAsker is a place the check can ask for one raw block: a trustless
@@ -126,6 +130,11 @@ type checker struct {
 	mu   sync.Mutex
 	file *os.File
 	done int
+	// given counts the root blocks each gateway has given, in earlier runs
+	// and this one; failed names the gateways that refused or could not be
+	// reached in this run.
+	given  map[string]int
+	failed map[string]bool
 }
 
 // run checks every target that has no result yet, and returns the latest
@@ -136,6 +145,13 @@ func (ck *checker) run(ctx context.Context, targets []*btarget, recheck bool) (m
 	if err != nil {
 		return nil, err
 	}
+	given, err := readGiven(path)
+	if err != nil {
+		return nil, err
+	}
+	ck.mu.Lock()
+	ck.given, ck.failed = given, map[string]bool{}
+	ck.mu.Unlock()
 	var todo []*btarget
 	for _, t := range targets {
 		r := results[t.Key]
@@ -187,6 +203,9 @@ func (ck *checker) run(ctx context.Context, targets []*btarget, recheck bool) (m
 					continue
 				}
 				results[t.Key] = rec
+				if rec.Found && rec.Gateway != "" {
+					ck.given[rec.Gateway]++
+				}
 				if err := ck.save(rec); err != nil && saveErr == nil {
 					saveErr = err
 				}
@@ -245,7 +264,7 @@ func (ck *checker) show(r *checkRec, done, total int) {
 	}
 	switch {
 	case r.Limited:
-		fmt.Fprintf(ck.out, "check %d/%d NOT ANSWERED %s: refused for coming too soon; asked again on the next run\n", done, total, what)
+		fmt.Fprintf(ck.out, "check %d/%d NOT ANSWERED %s: a gateway refused for coming too soon or could not be reached; asked again on the next run\n", done, total, what)
 	case r.PathError != "":
 		fmt.Fprintf(ck.out, "check %d/%d PATH %s: %s\n", done, total, what, r.PathError)
 	case !r.Found:
@@ -295,7 +314,7 @@ func (ck *checker) one(ctx context.Context, t *btarget) (*checkRec, error) {
 			}
 		}
 	}
-	g := &gwGetter{ctx: ctx, askers: ck.askers, idle: idle, blocks: filepath.Join(ck.dir, blocksDirName), cache: map[string][]byte{}}
+	g := &gwGetter{ctx: ctx, askers: ck.askersFor(rec), idle: idle, blocks: filepath.Join(ck.dir, blocksDirName), cache: map[string][]byte{}, failed: ck.fail}
 	finish := func(missing cid.Cid) (*checkRec, error) {
 		if err := g.diskError(); err != nil {
 			return nil, err
@@ -333,6 +352,52 @@ func (ck *checker) one(ctx context.Context, t *btarget) (*checkRec, error) {
 	return rec, nil
 }
 
+// askersFor says whom to ask about a target, in order. The gateways are
+// ranked by the root blocks they have given, in earlier runs and this one,
+// most first, ties in list order, and a gateway that has failed in this run
+// after the others. For a target the router says nobody announces, only the
+// first-ranked gateway that has given anything and not failed is asked, and
+// the user's node after it: a second gateway has never found what the first
+// did not, and every gateway asked costs its whole timeout. When no gateway
+// qualifies, or the target is announced or the router did not answer, every
+// gateway is asked in rank order. A gateway that is not asked records no
+// attempt, so a target it might have refused is not found rather than not
+// answered.
+func (ck *checker) askersFor(rec *checkRec) []blockAsker {
+	ck.mu.Lock()
+	defer ck.mu.Unlock()
+	var gws, rest []blockAsker
+	for _, a := range ck.askers {
+		if _, ok := a.(gatewayAsker); ok {
+			gws = append(gws, a)
+		} else {
+			rest = append(rest, a)
+		}
+	}
+	sort.SliceStable(gws, func(i, j int) bool {
+		fi, fj := ck.failed[gws[i].name()], ck.failed[gws[j].name()]
+		if fi != fj {
+			return fj
+		}
+		return ck.given[gws[i].name()] > ck.given[gws[j].name()]
+	})
+	if rec.Routing != nil && !rec.Routing.Announced() {
+		for _, a := range gws {
+			if ck.given[a.name()] > 0 && !ck.failed[a.name()] {
+				return append([]blockAsker{a}, rest...)
+			}
+		}
+	}
+	return append(gws, rest...)
+}
+
+// fail notes that a gateway refused or could not be reached.
+func (ck *checker) fail(name string) {
+	ck.mu.Lock()
+	ck.failed[name] = true
+	ck.mu.Unlock()
+}
+
 // gwGetter fetches blocks for one target from the askers in order, and
 // keeps each verified block under blocks/ by its CIDv1. boxo may read a
 // sharded folder's shards in parallel, so it is locked.
@@ -348,6 +413,7 @@ type gwGetter struct {
 	from     string
 	missing  cid.Cid
 	disk     error // a verified block that could not be kept
+	failed   func(gateway string)
 }
 
 var errNoGateway = errors.New("no gateway gave the block")
@@ -379,11 +445,18 @@ func (g *gwGetter) Get(c cid.Cid) ([]byte, error) {
 		if g.ctx.Err() != nil {
 			return nil, g.ctx.Err()
 		}
-		g.mu.Lock()
-		g.attempts = append(g.attempts, checkAttempt{
+		at := checkAttempt{
 			Gateway: a.name(), Block: c.String(),
 			Error: netutil.Clean(err.Error(), 300), Limited: errors.Is(err, gateway.ErrLimited),
-		})
+		}
+		if _, ok := a.(gatewayAsker); ok {
+			at.Unavailable = gateway.IsUnavailable(err)
+			if (at.Limited || at.Unavailable) && g.failed != nil {
+				g.failed(a.name())
+			}
+		}
+		g.mu.Lock()
+		g.attempts = append(g.attempts, at)
 		g.mu.Unlock()
 	}
 	g.mu.Lock()
@@ -416,11 +489,12 @@ func (g *gwGetter) diskError() error {
 }
 
 // refusedFor says a source refused the missing block for coming too soon
-// (or was not asked because it had been given up on). Such a target was
-// not answered by every source, so it is not recorded as not found.
+// (or was not asked because it had been given up on), or could not be
+// reached or answered with a server error. Such a target was not answered
+// by every source, so it is not recorded as not found.
 func refusedFor(attempts []checkAttempt, missing string) bool {
 	for _, a := range attempts {
-		if a.Block == missing && a.Limited {
+		if a.Block == missing && (a.Limited || a.Unavailable) {
 			return true
 		}
 	}
@@ -513,6 +587,32 @@ func readChecks(path string) (map[string]*checkRec, error) {
 			r.Limited = true
 		}
 		out[r.Key] = &r
+	}
+	return out, sc.Err()
+}
+
+// readGiven counts, for each gateway, the targets of which it gave the
+// root block, over every found line of check.jsonl.
+func readGiven(path string) (map[string]int, error) {
+	out := map[string]int{}
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return out, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 16<<20)
+	for sc.Scan() {
+		var r struct {
+			Found   bool   `json:"found"`
+			Gateway string `json:"gateway"`
+		}
+		if json.Unmarshal(sc.Bytes(), &r) == nil && r.Found && r.Gateway != "" {
+			out[r.Gateway]++
+		}
 	}
 	return out, sc.Err()
 }
