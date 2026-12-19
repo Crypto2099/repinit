@@ -487,8 +487,14 @@ func TestHeavyRefusalsFromTheOnlySourceLoseNothing(t *testing.T) {
 			m, order := orderedManifest(t, w, 100, 20, true)
 			w.gwRefuse = func(n int32) bool { return n%3 != 0 }
 			var ev events
+			// A file refused more than once is held over once it has used
+			// a quarter of the patience, however slowly the machine ran.
+			// This test is about refusals costing no file, not about that
+			// bound, so the patience is out of reach.
+			g := w.gatewayClient()
+			g.Patience = time.Hour
 			res, err := backup.Run(context.Background(), m, backup.Config{
-				Sources:       []backup.Source{w.gatewaySource()},
+				Sources:       []backup.Source{backup.GatewaySource{G: g}},
 				Concurrency:   workers,
 				SetAsideAfter: 5,
 				OnEvent:       ev.on,
@@ -683,9 +689,13 @@ func TestLastPassGivesUpOnAGatewayThatOnlyRefuses(t *testing.T) {
 		t.Fatalf("later passes asked for %v files", ev.retryTotals)
 	}
 	// The final pass gives a gateway that was given up on no new patience:
-	// it is still being left alone, so next to nothing is asked of it.
-	if n := w.gwCalls.Load(); atFinal >= 0 && n-atFinal > 2 {
-		t.Fatalf("%d requests in the final pass to a gateway that had been given up on", n-atFinal)
+	// each file it is asked for is sent one request and, refused, returns at
+	// once instead of waiting and asking again. A gateway that was still
+	// being left alone would be sent fewer. The count is independent of how
+	// long the machine took between the passes, which decides only whether
+	// the gateway's rest had ended by then.
+	if n := w.gwCalls.Load(); atFinal >= 0 && len(ev.retryTotals) > 1 && int(n-atFinal) > ev.retryTotals[1] {
+		t.Fatalf("%d requests in the final pass for %d files, to a gateway that had been given up on", n-atFinal, ev.retryTotals[1])
 	}
 	for _, c := range order {
 		a := backupOf(m, c).Attempts

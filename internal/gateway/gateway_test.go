@@ -667,6 +667,10 @@ func TestPatientWorkersAllGetTheirAnswers(t *testing.T) {
 	f := newFake(t)
 	f.refuse = func(n int) bool { return n%4 != 0 }
 	g := f.patient()
+	// A file queued behind the others may wait longer than a quarter of the
+	// patience on a slow machine, and is then given back its refusal. This
+	// test is about the number of requests, so the patience is out of reach.
+	g.Patience = time.Hour
 	const files, workers = 24, 4
 	jobs := make(chan cid.Cid, files)
 	for i := range files {
