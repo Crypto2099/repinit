@@ -47,7 +47,7 @@ func TestWizardPinsOnPinata(t *testing.T) {
 	dir := t.TempDir()
 	// The project ID; yes to Pinata; the JWT; Enter for the free plan;
 	// Enter to upload.
-	out := run(t, pinataOpts(dir, bf.URL, fp), secretID+"\ny\n"+pinataJWT+"\n\n\n")
+	out := runNew(t, pinataOpts(dir, bf.URL, fp), secretID+"\ny\n"+pinataJWT+"\n\n\n")
 	for _, s := range []string{
 		"Step 7 of 7: pinning on Pinata (optional)",
 		pinataConsole,
@@ -105,19 +105,19 @@ func TestWizardPinataCanBeSkipped(t *testing.T) {
 	bf := twoFiles(t)
 	fp := testutil.NewFakePinata(t, pinataJWT)
 	// No to Pinata.
-	out := run(t, pinataOpts(t.TempDir(), bf.URL, fp), secretID+"\nn\n")
+	out := runNew(t, pinataOpts(t.TempDir(), bf.URL, fp), secretID+"\nn\n")
 	if !strings.Contains(out, "Pin your backups on Pinata? [y/N]") || !strings.Contains(out, "Not using Pinata.") {
 		t.Errorf("output:\n%s", out)
 	}
 	// Yes, then Enter at the key.
-	out = run(t, pinataOpts(t.TempDir(), bf.URL, fp), secretID+"\ny\n\n")
+	out = runNew(t, pinataOpts(t.TempDir(), bf.URL, fp), secretID+"\ny\n\n")
 	if !strings.Contains(out, "Pinata JWT (or press Enter to skip)") || !strings.Contains(out, "Not using Pinata.") {
 		t.Errorf("output:\n%s", out)
 	}
 	// -pinata none.
 	opt := pinataOpts(t.TempDir(), bf.URL, fp)
 	opt.Pinata = "none"
-	out = run(t, opt, secretID+"\n")
+	out = runNew(t, opt, secretID+"\n")
 	if !strings.Contains(out, "Not using Pinata.") || strings.Contains(out, "Pin your backups on Pinata?") {
 		t.Errorf("output:\n%s", out)
 	}
@@ -133,7 +133,7 @@ func TestWizardPinataRefusesPastesThatAreNotItsKey(t *testing.T) {
 	apiKey := "0123456789abcdef0123"
 	// The project ID again by mistake; an API key instead of the JWT; a
 	// made-up JWT that Pinata refuses.
-	out := run(t, pinataOpts(dir, bf.URL, fp), secretID+"\ny\n"+secretID+"\n"+apiKey+"\nabc.def.ghi\n")
+	out := runNew(t, pinataOpts(dir, bf.URL, fp), secretID+"\ny\n"+secretID+"\n"+apiKey+"\nabc.def.ghi\n")
 	for _, s := range []string{
 		"That looks like your Blockfrost project ID, not a Pinata key, so it was\nnot sent anywhere.",
 		"That looks like the API key Pinata shows beside the JWT, so it was not\nsent anywhere.",
@@ -161,7 +161,7 @@ func TestWizardPinataKeyWithoutGatewayReadAsksForAnother(t *testing.T) {
 	fp := testutil.NewFakePinata(t, pinataJWT)
 	fp.NoGatewayScope = true
 	// The JWT; then Enter at the key prompt to skip.
-	out := run(t, pinataOpts(t.TempDir(), bf.URL, fp), secretID+"\ny\n"+pinataJWT+"\n\n")
+	out := runNew(t, pinataOpts(t.TempDir(), bf.URL, fp), secretID+"\ny\n"+pinataJWT+"\n\n")
 	if !strings.Contains(out, "That key cannot read your Pinata gateways.") || !strings.Contains(out, "Not using Pinata.") ||
 		fp.CallCount("upload") != 0 {
 		t.Errorf("output:\n%s", out)
@@ -172,9 +172,9 @@ func TestWizardPinataWithNoGatewayLooksAgain(t *testing.T) {
 	bf := twoFiles(t)
 	fp := testutil.NewFakePinata(t, pinataJWT)
 	fp.Domains = nil
-	in := &steps{lines: []string{secretID, "y", pinataJWT, "y", "", ""}, before: map[int]func(){
+	in := &steps{lines: []string{"1", secretID, "y", pinataJWT, "y", "", ""}, before: map[int]func(){
 		// The user makes a gateway before looking again.
-		3: func() { fp.Mu.Lock(); fp.Domains = []string{"made-just-now-42"}; fp.Mu.Unlock() },
+		4: func() { fp.Mu.Lock(); fp.Domains = []string{"made-just-now-42"}; fp.Mu.Unlock() },
 	}}
 	out := runFrom(t, pinataOpts(t.TempDir(), bf.URL, fp), in)
 	for _, s := range []string{
@@ -190,7 +190,7 @@ func TestWizardPinataWithNoGatewayLooksAgain(t *testing.T) {
 	// Answering no skips Pinata.
 	fp2 := testutil.NewFakePinata(t, pinataJWT)
 	fp2.Domains = nil
-	out = run(t, pinataOpts(t.TempDir(), bf.URL, fp2), secretID+"\ny\n"+pinataJWT+"\nn\n")
+	out = runNew(t, pinataOpts(t.TempDir(), bf.URL, fp2), secretID+"\ny\n"+pinataJWT+"\nn\n")
 	if !strings.Contains(out, "Not using Pinata.") || fp2.CallCount("upload") != 0 {
 		t.Errorf("output:\n%s", out)
 	}
@@ -205,7 +205,7 @@ func TestWizardPinataFreePlanSendsOnlyWhatFits(t *testing.T) {
 	}
 	fp.Mu.Unlock()
 	dir := t.TempDir()
-	out := run(t, pinataOpts(dir, bf.URL, fp), secretID+"\ny\n"+pinataJWT+"\n\n\n")
+	out := runNew(t, pinataOpts(dir, bf.URL, fp), secretID+"\ny\n"+pinataJWT+"\n\n\n")
 	for _, s := range []string{
 		"Your Pinata account holds 499 files, 49.9 kB, now.",
 		"Only 1 of them",
@@ -238,7 +238,7 @@ func TestWizardPaidPinataNamesWhatThePlanIncludes(t *testing.T) {
 	bf := twoFiles(t)
 	fp := testutil.NewFakePinata(t, pinataJWT)
 	// No to the free plan.
-	out := run(t, pinataOpts(t.TempDir(), bf.URL, fp), secretID+"\ny\n"+pinataJWT+"\nn\n\n")
+	out := runNew(t, pinataOpts(t.TempDir(), bf.URL, fp), secretID+"\ny\n"+pinataJWT+"\nn\n\n")
 	for _, s := range []string{
 		"Picnic, Pinata's smallest paid plan, includes 1 TB of storage",
 		"$0.07 per GB stored",
@@ -333,7 +333,7 @@ func TestWizardDoesNotAskAboutLargeFilesWithoutServices(t *testing.T) {
 	dir := t.TempDir()
 	backedUpFolder(t, dir, bf)
 	addLargeBackup(t, dir)
-	out := run(t, Options{Dir: dir, Kubo: "none", Filebase: "none", Pinata: "none", BlockfrostURL: bf.URL}, "\n")
+	out := runNew(t, Options{Dir: dir, Kubo: "none", Filebase: "none", Pinata: "none", BlockfrostURL: bf.URL}, "\n")
 	if strings.Contains(out, "Files over 100 MB") {
 		t.Errorf("output:\n%s", out)
 	}

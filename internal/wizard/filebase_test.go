@@ -45,7 +45,7 @@ func TestWizardPinsOnFilebase(t *testing.T) {
 	// The project ID; yes to Filebase; a wrong token, the right one; Enter
 	// to pin.
 	in := secretID + "\ny\nnot-the-token\n" + fbToken + "\n\n"
-	out := run(t, Options{Dir: dir, Kubo: "none", BlockfrostURL: bf.URL, FilebaseURL: fb.URL()}, in)
+	out := runNew(t, Options{Dir: dir, Kubo: "none", BlockfrostURL: bf.URL, FilebaseURL: fb.URL()}, in)
 	for _, s := range []string{
 		"Step 6 of 7: pinning on Filebase (optional)",
 		filebaseConsole,
@@ -101,7 +101,7 @@ func TestWizardFilebaseRefusesAProjectIDAsAToken(t *testing.T) {
 	dir := t.TempDir()
 	// The project ID; yes to Filebase; the project ID again by mistake;
 	// Enter to skip.
-	out := run(t, Options{Dir: dir, Kubo: "none", BlockfrostURL: bf.URL, FilebaseURL: fb.URL()}, secretID+"\ny\n"+secretID+"\n\n")
+	out := runNew(t, Options{Dir: dir, Kubo: "none", BlockfrostURL: bf.URL, FilebaseURL: fb.URL()}, secretID+"\ny\n"+secretID+"\n\n")
 	if !strings.Contains(out, "That looks like your Blockfrost project ID, not a Filebase token") ||
 		!strings.Contains(out, "Not using Filebase.") {
 		t.Errorf("output:\n%s", out)
@@ -119,7 +119,7 @@ func TestWizardFilebaseRefusesAProjectIDAsAToken(t *testing.T) {
 
 func TestWizardFilebaseNoneSkipsTheStep(t *testing.T) {
 	bf := twoFiles(t)
-	out := run(t, Options{Dir: t.TempDir(), Kubo: "none", Filebase: "none", BlockfrostURL: bf.URL}, secretID+"\n")
+	out := runNew(t, Options{Dir: t.TempDir(), Kubo: "none", Filebase: "none", BlockfrostURL: bf.URL}, secretID+"\n")
 	if !strings.Contains(out, "Not using Filebase.") || strings.Contains(out, "Pin your backups on Filebase?") {
 		t.Errorf("output:\n%s", out)
 	}
@@ -130,7 +130,7 @@ func TestWizardFilebaseUnreachableLeavesANote(t *testing.T) {
 	gone := httptest.NewServer(http.NotFoundHandler())
 	gone.Close()
 	dir := t.TempDir()
-	out := run(t, Options{Dir: dir, Kubo: "none", BlockfrostURL: bf.URL, FilebaseURL: gone.URL}, secretID+"\ny\n"+fbToken+"\n")
+	out := runNew(t, Options{Dir: dir, Kubo: "none", BlockfrostURL: bf.URL, FilebaseURL: gone.URL}, secretID+"\ny\n"+fbToken+"\n")
 	for _, s := range []string{
 		"Could not use Filebase: cannot connect to Filebase at " + gone.URL,
 		"Nothing was pinned on Filebase: cannot connect to Filebase",
@@ -215,7 +215,7 @@ func TestWizardSendsOnlyAnIPFSProjectIDToBlockfrost(t *testing.T) {
 		mu.Unlock()
 		inner.ServeHTTP(w, r)
 	})
-	out := run(t, Options{Dir: t.TempDir(), Kubo: "none", Filebase: "none", BlockfrostURL: bf.URL}, fbToken+"\n"+secretID+"\n")
+	out := runNew(t, Options{Dir: t.TempDir(), Kubo: "none", Filebase: "none", BlockfrostURL: bf.URL}, fbToken+"\n"+secretID+"\n")
 	if !strings.Contains(out, "That is not a Blockfrost IPFS project ID") || !strings.Contains(out, "Backed up and checked: 2 of 2") {
 		t.Errorf("output:\n%s", out)
 	}

@@ -72,7 +72,7 @@ func TestWizardBacksUpAndNeverWritesTheProjectID(t *testing.T) {
 	dir := t.TempDir()
 	var out bytes.Buffer
 	// A wrong ID first, then the right one.
-	in := strings.NewReader("ipfsWRONGwrongWRONGwrong0123456789ab\n" + secretID + "\n")
+	in := strings.NewReader("1\nipfsWRONGwrongWRONGwrong0123456789ab\n" + secretID + "\n")
 	err := Run(context.Background(), NewTestUI(in, &out), Options{
 		Dir: dir, Kubo: "none", Gateways: []string{}, Concurrency: 2,
 		BlockfrostURL: bf.URL, Version: "test",
@@ -137,6 +137,13 @@ func twoFiles(t *testing.T) *httptest.Server {
 	return fakeBlockfrost(t, pins, files)
 }
 
+// runNew runs the wizard on a folder that holds nothing yet, which asks the
+// mode question first: it is answered with 1, the Blockfrost pins.
+func runNew(t *testing.T, opt Options, input string) string {
+	t.Helper()
+	return run(t, opt, "1\n"+input)
+}
+
 func run(t *testing.T, opt Options, input string) string {
 	t.Helper()
 	return runFrom(t, opt, strings.NewReader(input))
@@ -199,7 +206,7 @@ func TestWizardPinsBackupsOnTheNodeGiven(t *testing.T) {
 	node := testutil.NewFakeKubo(t)
 	dir := t.TempDir()
 	// The project ID, then Enter to pin.
-	out := run(t, Options{Dir: dir, Kubo: node.URL(), BlockfrostURL: bf.URL}, secretID+"\n\n")
+	out := runNew(t, Options{Dir: dir, Kubo: node.URL(), BlockfrostURL: bf.URL}, secretID+"\n\n")
 	for _, s := range []string{
 		"Connected to IPFS node at " + node.URL(),
 		"Pin 2 backed-up files on this node?",
@@ -228,7 +235,7 @@ func TestWizardPinsBackupsOnTheNodeGiven(t *testing.T) {
 func TestWizardSkipsBlockfrostAndFindsTheLocalNode(t *testing.T) {
 	bf := twoFiles(t)
 	dir := t.TempDir()
-	run(t, Options{Dir: dir, Kubo: "none", BlockfrostURL: bf.URL}, secretID+"\n")
+	runNew(t, Options{Dir: dir, Kubo: "none", BlockfrostURL: bf.URL}, secretID+"\n")
 	bf.Close()
 
 	node := testutil.NewFakeKubo(t)
@@ -266,7 +273,7 @@ func TestWizardWithNoNodeRecommendsKubo(t *testing.T) {
 	gone.Close()
 	// The project ID, Enter for "no" to a node on another machine, and
 	// Enter for "no" to looking for a node in step 5.
-	out := run(t, Options{Dir: t.TempDir(), LocalNode: gone.URL, BlockfrostURL: bf.URL}, secretID+"\n\n\n")
+	out := runNew(t, Options{Dir: t.TempDir(), LocalNode: gone.URL, BlockfrostURL: bf.URL}, secretID+"\n\n\n")
 	for _, s := range []string{
 		"No IPFS node is running on this computer.",
 		"No IPFS node is connected, so nothing is pinned yet.",
@@ -306,10 +313,10 @@ func TestWizardFindsANodeStartedDuringStep5(t *testing.T) {
 	}
 	dead(true)()
 	in := &steps{
-		// The project ID; no to a node elsewhere; look (nothing yet); look
+		// The mode; the project ID; no to a node elsewhere; look (nothing yet); look
 		// again once the node is up; Enter to pin.
-		lines:  []string{secretID, "", "y", "y", ""},
-		before: map[int]func(){3: dead(false)},
+		lines:  []string{"1", secretID, "", "y", "y", ""},
+		before: map[int]func(){4: dead(false)},
 	}
 	dir := t.TempDir()
 	out := runFrom(t, Options{Dir: dir, LocalNode: node.URL(), BlockfrostURL: bf.URL, NodeWait: time.Millisecond}, in)
@@ -340,7 +347,7 @@ func TestWizardFindsANodeStartedDuringStep5(t *testing.T) {
 // With -kubo none, step 5 asks nothing but says how to pin on a node later.
 func TestWizardWithNoNodeFlagSaysHowToPinOnANodeLater(t *testing.T) {
 	bf := twoFiles(t)
-	out := run(t, Options{Dir: t.TempDir(), Kubo: "none", BlockfrostURL: bf.URL}, secretID+"\n")
+	out := runNew(t, Options{Dir: t.TempDir(), Kubo: "none", BlockfrostURL: bf.URL}, secretID+"\n")
 	if !strings.Contains(out, "run the program again without -kubo none") {
 		t.Errorf("output:\n%s", out)
 	}
@@ -353,7 +360,7 @@ func TestWizardWithNoNodeFlagSaysHowToPinOnANodeLater(t *testing.T) {
 // finished backup of two files, and returns the two CAR paths.
 func backedUpFolder(t *testing.T, dir string, bf *httptest.Server) []string {
 	t.Helper()
-	run(t, Options{Dir: dir, Kubo: "none", BlockfrostURL: bf.URL}, secretID+"\n")
+	runNew(t, Options{Dir: dir, Kubo: "none", BlockfrostURL: bf.URL}, secretID+"\n")
 	cars, _ := filepath.Glob(filepath.Join(dir, manifest.CARDir, "*.car"))
 	if len(cars) != 2 {
 		t.Fatalf("%d CARs", len(cars))
@@ -418,7 +425,7 @@ func TestWizardAfterTheShutdownReportsAMissingBackup(t *testing.T) {
 func TestWizardDecliningTheLocalNodeIsNotToldToInstallOne(t *testing.T) {
 	bf := twoFiles(t)
 	node := testutil.NewFakeKubo(t)
-	out := run(t, Options{Dir: t.TempDir(), LocalNode: node.URL(), BlockfrostURL: bf.URL}, secretID+"\nn\n")
+	out := runNew(t, Options{Dir: t.TempDir(), LocalNode: node.URL(), BlockfrostURL: bf.URL}, secretID+"\nn\n")
 	if !strings.Contains(out, "You chose not to use the IPFS node on this computer") {
 		t.Errorf("output:\n%s", out)
 	}
@@ -436,7 +443,7 @@ func TestWizardRefusesAProjectIDAsANodeAddress(t *testing.T) {
 	dir := t.TempDir()
 	// The ID; yes to a node elsewhere; the ID again by mistake; a real
 	// address that does not answer; no to trying another.
-	out := run(t, Options{Dir: dir, LocalNode: gone.URL, BlockfrostURL: bf.URL}, secretID+"\ny\n"+secretID+"\n"+gone.URL+"\nn\n")
+	out := runNew(t, Options{Dir: dir, LocalNode: gone.URL, BlockfrostURL: bf.URL}, secretID+"\ny\n"+secretID+"\n"+gone.URL+"\nn\n")
 	if !strings.Contains(out, "That looks like your Blockfrost project ID, not a node address") {
 		t.Errorf("output:\n%s", out)
 	}
@@ -460,7 +467,7 @@ func TestWizardChecksEarlierPinsEvenWhenNothingNewIsPinned(t *testing.T) {
 	bf := twoFiles(t)
 	node := testutil.NewFakeKubo(t)
 	dir := t.TempDir()
-	run(t, Options{Dir: dir, Kubo: node.URL(), BlockfrostURL: bf.URL}, secretID+"\n\n")
+	runNew(t, Options{Dir: dir, Kubo: node.URL(), BlockfrostURL: bf.URL}, secretID+"\n\n")
 	node.Mu.Lock()
 	lost := node.Imports[0]
 	delete(node.Pinned, lost)
@@ -511,7 +518,7 @@ func TestWizardRefusesACardanoProjectID(t *testing.T) {
 	const cardanoID = "mainnetAbCdEfGhIjKlMnOpQrStUvWxYz012345"
 	bf := twoFiles(t)
 	seen := recordIDs(bf)
-	out := run(t, Options{Dir: t.TempDir(), Kubo: "none", Filebase: "none", BlockfrostURL: bf.URL}, cardanoID+"\n"+secretID+"\n")
+	out := runNew(t, Options{Dir: t.TempDir(), Kubo: "none", Filebase: "none", BlockfrostURL: bf.URL}, cardanoID+"\n"+secretID+"\n")
 	for _, want := range []string{
 		"That looks like a Cardano mainnet project ID, so it was not sent.",
 		"needs the ID of an IPFS project, which starts with \"ipfs\"",
@@ -534,7 +541,7 @@ func TestWizardStopsAfterThreeIDsThatAreNotIPFS(t *testing.T) {
 	bf := twoFiles(t)
 	seen := recordIDs(bf)
 	var out bytes.Buffer
-	input := "preprodAbCdEfGhIjKlMnOpQrStUvWxYz012345\npreviewAbCdEfGhIjKlMnOpQrStUvWxYz012345\nnot-an-id\n"
+	input := "1\npreprodAbCdEfGhIjKlMnOpQrStUvWxYz012345\npreviewAbCdEfGhIjKlMnOpQrStUvWxYz012345\nnot-an-id\n"
 	err := Run(context.Background(), NewTestUI(strings.NewReader(input), &out),
 		Options{Version: "test", Concurrency: 2, Gateways: []string{}, Dir: t.TempDir(), Kubo: "none", Filebase: "none", BlockfrostURL: bf.URL})
 	if err == nil {
@@ -562,8 +569,8 @@ func TestWizardStep5WithNothingBackedUpOffersNoNode(t *testing.T) {
 	bf := fakeBlockfrost(t, []map[string]any{{"ipfs_hash": c, "size": "100", "state": "pinned", "time_created": 1, "time_pinned": 2, "filecoin": false}}, map[string][]byte{})
 	gone := httptest.NewServer(http.NotFoundHandler())
 	gone.Close()
-	// The project ID; no to a node elsewhere.
-	out := run(t, Options{Dir: t.TempDir(), LocalNode: gone.URL, BlockfrostURL: bf.URL, Filebase: "none", NodeWait: time.Millisecond}, secretID+"\n\n")
+	// The mode; the project ID; no to a node elsewhere.
+	out := runNew(t, Options{Dir: t.TempDir(), LocalNode: gone.URL, BlockfrostURL: bf.URL, Filebase: "none", NodeWait: time.Millisecond}, secretID+"\n\n")
 	if !strings.Contains(out, "Nothing is backed up yet, so there is nothing to pin.") || strings.Contains(out, "Look for an IPFS node") {
 		t.Errorf("step 5 with nothing backed up:\n%s", out)
 	}

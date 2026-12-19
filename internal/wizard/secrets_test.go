@@ -223,7 +223,7 @@ func TestProjectIDPromptRefusesOtherSecrets(t *testing.T) {
 			s := foreignSecrets[kind]
 			bf, seen := recordingProxy(t, twoFiles(t).URL)
 			dir := t.TempDir()
-			out := run(t, Options{Dir: dir, Kubo: "none", Filebase: "none", Pinata: "none", BlockfrostURL: bf.URL}, s+"\n"+secretID+"\n")
+			out := runNew(t, Options{Dir: dir, Kubo: "none", Filebase: "none", Pinata: "none", BlockfrostURL: bf.URL}, s+"\n"+secretID+"\n")
 			if !strings.Contains(out, "That looks like your "+kind.name()+", not a Blockfrost project ID, so it was\nnot sent anywhere.") {
 				t.Errorf("output:\n%s", out)
 			}
@@ -245,7 +245,7 @@ func TestNodeAddressPromptRefusesEverySecret(t *testing.T) {
 			dir := t.TempDir()
 			// The ID; yes to a node elsewhere; the secret by mistake; an
 			// address that does not answer; no to trying another.
-			out := run(t, Options{Dir: dir, LocalNode: gone.URL, Filebase: "none", Pinata: "none", BlockfrostURL: bf.URL},
+			out := runNew(t, Options{Dir: dir, LocalNode: gone.URL, Filebase: "none", Pinata: "none", BlockfrostURL: bf.URL},
 				secretID+"\ny\n"+s+"\n"+gone.URL+"\nn\n")
 			if !strings.Contains(out, "That looks like your "+kind.name()+", not a node address, so it was\nnot sent anywhere.") {
 				t.Errorf("output:\n%s", out)
@@ -322,7 +322,7 @@ func TestFilebasePromptRefusesOtherSecrets(t *testing.T) {
 			dir := t.TempDir()
 			// The project ID; yes to Filebase; the secret by mistake;
 			// Enter to skip.
-			out := run(t, Options{Dir: dir, Kubo: "none", Pinata: "none", BlockfrostURL: bf.URL, FilebaseURL: fb.URL},
+			out := runNew(t, Options{Dir: dir, Kubo: "none", Pinata: "none", BlockfrostURL: bf.URL, FilebaseURL: fb.URL},
 				secretID+"\ny\n"+s+"\n\n")
 			if !strings.Contains(out, "That looks like your "+kind.name()+", not a Filebase token, so it was\nnot sent anywhere.") {
 				t.Errorf("output:\n%s", out)
@@ -347,7 +347,7 @@ func TestPinataPromptRefusesOtherSecrets(t *testing.T) {
 			dir := t.TempDir()
 			// The project ID; yes to Pinata; the secret by mistake; Enter
 			// to skip.
-			out := run(t, pinataOpts(dir, bf.URL, fp), secretID+"\ny\n"+s+"\n\n")
+			out := runNew(t, pinataOpts(dir, bf.URL, fp), secretID+"\ny\n"+s+"\n\n")
 			if !strings.Contains(out, "That looks like your "+kind.name()+", not a Pinata key, so it was\nnot sent anywhere.") {
 				t.Errorf("output:\n%s", out)
 			}
@@ -430,7 +430,7 @@ func TestPinataPromptRefusesAJWTInsideOtherText(t *testing.T) {
 			fp := testutil.NewFakePinata(t, pinataJWT)
 			dir := t.TempDir()
 			// The project ID; yes to Pinata; the paste; Enter to skip.
-			out := run(t, pinataOpts(dir, bf.URL, fp), secretID+"\ny\n"+s+"\n\n")
+			out := runNew(t, pinataOpts(dir, bf.URL, fp), secretID+"\ny\n"+s+"\n\n")
 			if !strings.Contains(out, "That has a Pinata JWT inside other text, so it was not sent anywhere.\nPaste only the JWT") {
 				t.Errorf("output:\n%s", out)
 			}
@@ -452,7 +452,7 @@ func TestPinataPromptAsksForTheJWTNotTheAPIKeyOrSecret(t *testing.T) {
 			bf := twoFiles(t)
 			fp := testutil.NewFakePinata(t, pinataJWT)
 			dir := t.TempDir()
-			out := run(t, pinataOpts(dir, bf.URL, fp), secretID+"\ny\n"+s+"\n\n")
+			out := runNew(t, pinataOpts(dir, bf.URL, fp), secretID+"\ny\n"+s+"\n\n")
 			for _, want := range []string{"That looks like the " + which + " Pinata shows beside the JWT, so it was not\nsent anywhere.",
 				"it shows three values: an API key,\nan API secret and a JWT. This program needs the JWT"} {
 				if !strings.Contains(out, want) {
@@ -487,7 +487,7 @@ func TestAnswersThatBelongAtAPromptAreKept(t *testing.T) {
 		}))
 		t.Cleanup(fb.Close)
 		dir := t.TempDir()
-		out := run(t, Options{Dir: dir, Kubo: "none", Pinata: "none", BlockfrostURL: bf.URL, FilebaseURL: fb.URL},
+		out := runNew(t, Options{Dir: dir, Kubo: "none", Pinata: "none", BlockfrostURL: bf.URL, FilebaseURL: fb.URL},
 			secretID+"\ny\n"+filebaseShaped+"\n\n")
 		if strings.Contains(out, "That looks like") || !strings.Contains(out, "Filebase did not accept that token") {
 			t.Errorf("output:\n%s", out)
@@ -501,7 +501,7 @@ func TestAnswersThatBelongAtAPromptAreKept(t *testing.T) {
 	t.Run("project ID with spaces", func(t *testing.T) {
 		bf := twoFiles(t)
 		dir := t.TempDir()
-		out := run(t, Options{Dir: dir, Kubo: "none", Filebase: "none", Pinata: "none", BlockfrostURL: bf.URL}, "  "+secretID+"  \n")
+		out := runNew(t, Options{Dir: dir, Kubo: "none", Filebase: "none", Pinata: "none", BlockfrostURL: bf.URL}, "  "+secretID+"  \n")
 		if strings.Contains(out, "That looks like") || !strings.Contains(out, "Backed up and checked: 2 of 2") {
 			t.Errorf("output:\n%s", out)
 		}
@@ -530,7 +530,7 @@ func TestPinataWaitIsShownOnScreen(t *testing.T) {
 	dir := t.TempDir()
 	opt := pinataOpts(dir, bf.URL, fp)
 	opt.PinataRetryWait = func(int) time.Duration { return time.Millisecond }
-	out := run(t, opt, secretID+"\ny\n"+pinataJWT+"\n\n\n")
+	out := runNew(t, opt, secretID+"\ny\n"+pinataJWT+"\n\n\n")
 	if strings.Count(out, "Pinata asked this program to slow down, so this program waits") != 1 {
 		t.Errorf("output:\n%s", out)
 	}
@@ -553,7 +553,7 @@ func TestPinataPromptTakesTheJWTLineOfACopiedKey(t *testing.T) {
 	// the key and secret lines; another wrong paste; the copied key's
 	// three lines, the last of which is the third try; Enter for the free
 	// plan; Enter to upload.
-	out := run(t, pinataOpts(dir, bf.URL, fp), secretID+"\ny\n"+
+	out := runNew(t, pinataOpts(dir, bf.URL, fp), secretID+"\ny\n"+
 		"hunter2\n"+keyLine+"\n"+secretLine+"\nhunter2\n"+keyLine+"\n"+secretLine+"\nJWT: "+pinataJWT+"\n\n\n")
 	for _, want := range []string{
 		"That line is the API key, which Pinata copies together with the JWT. It\nwas not sent anywhere. Only the JWT is wanted here",
@@ -588,7 +588,7 @@ func TestNodeAddressPromptRefusesNearMisses(t *testing.T) {
 			gone := httptest.NewServer(http.NotFoundHandler())
 			gone.Close()
 			dir := t.TempDir()
-			out := run(t, Options{Dir: dir, LocalNode: gone.URL, Filebase: "none", Pinata: "none", BlockfrostURL: bf.URL},
+			out := runNew(t, Options{Dir: dir, LocalNode: gone.URL, Filebase: "none", Pinata: "none", BlockfrostURL: bf.URL},
 				secretID+"\ny\n"+s+"\n"+gone.URL+"\nn\n")
 			if !strings.Contains(out, ", not a node address, so it was\nnot sent anywhere.") {
 				t.Errorf("output:\n%s", out)

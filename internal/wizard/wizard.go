@@ -64,6 +64,14 @@ type Options struct {
 	// aside.
 	SetAsideAfter int
 	Version       string
+	// KoiosURL overrides the address of Koios, which lists a wallet's
+	// tokens, for tests. KoiosToken is an optional Koios token, from the
+	// environment; the wizard never asks for one.
+	KoiosURL   string
+	KoiosToken string
+	// Router overrides the address of the delegated routing service the
+	// wallet check asks, for tests.
+	Router string
 	// Now, if set, replaces the clock, for tests.
 	Now func() time.Time
 }
@@ -77,10 +85,25 @@ const LockFileName = "repinit.lock"
 // Run is the whole wizard. It returns an error only for failures the user
 // has already been told about in plain words; the caller just exits.
 func Run(ctx context.Context, u *UI, opt Options) error {
-	u.Say("repinit %s: back up your Blockfrost IPFS pins", opt.Version)
+	u.Say("repinit %s: save IPFS files before Blockfrost's IPFS service closes", opt.Version)
 	u.Blank()
-	u.Say("Blockfrost is closing its IPFS service on 30 December 2026. After that day,")
-	u.Say("files pinned there may no longer be downloadable. This program:")
+	u.Say("Blockfrost closes its IPFS service on 30 December 2026. Files pinned there")
+	u.Say("may not be downloadable after that day, and many NFTs' files were pinned")
+	u.Say("there, so whether a token's image stays online depends on who else keeps it.")
+	u.Blank()
+	mode, err := chooseMode(u, opt)
+	if err != nil {
+		return err
+	}
+	if mode != modeBlockfrost {
+		return runTokens(ctx, u, opt, mode)
+	}
+	return runBlockfrost(ctx, u, opt)
+}
+
+// runBlockfrost backs up the files pinned with Blockfrost's IPFS service.
+func runBlockfrost(ctx context.Context, u *UI, opt Options) error {
+	u.Say("This program:")
 	u.Say("  1. lists every file you pinned with Blockfrost,")
 	u.Say("  2. saves a checked copy of each one on this computer,")
 	u.Say("  3. if you want, pins the copies on your own IPFS node, with the pinning")
@@ -90,26 +113,12 @@ func Run(ctx context.Context, u *UI, opt Options) error {
 
 	// Step 1: the working folder.
 	u.Heading("Step 1 of 7: where to keep the backup")
-	dir, err := chooseDir(u, opt.Dir)
+	ch, err := chooseFolder(u, opt, modeBlockfrost)
 	if err != nil {
 		return err
 	}
-	lock, err := fsutil.TryLock(filepath.Join(dir, LockFileName))
-	if err != nil {
-		if errors.Is(err, fsutil.ErrLocked) {
-			u.Say("Another copy of this program is already working in %s.", dir)
-			u.Say("Let it finish, or close it, before starting another one in the same folder.")
-		} else {
-			u.Say("Cannot use the folder %s: %v", dir, err)
-		}
-		return err
-	}
-	defer lock.Unlock()
-	m, err := manifest.Open(dir)
-	if err != nil {
-		u.Say("Cannot read the earlier run in %s: %v", dir, err)
-		return err
-	}
+	dir, m := ch.dir, ch.m
+	defer ch.lock.Unlock()
 	logger, closeLog := openLog(dir)
 	defer closeLog()
 	logger.Info("start", "version", opt.Version, "dir", dir)
@@ -130,6 +139,15 @@ func Run(ctx context.Context, u *UI, opt Options) error {
 	}
 	bf, sum, err := listPins(ctx, u, m, opt, logger)
 	if err != nil {
+		return err
+	}
+	if err := m.Update(func(m *manifest.Manifest) error {
+		if m.Source == nil {
+			m.Source = &manifest.Source{Kind: manifest.SourceBlockfrost}
+		}
+		return nil
+	}); err != nil {
+		u.Say("Cannot save the record of this folder: %v", err)
 		return err
 	}
 	u.Blank()
@@ -323,19 +341,29 @@ func finish(u *UI, m *manifest.Manifest, note string, logger *slog.Logger) error
 	return nil
 }
 
-func defaultDir() string {
+func defaultDir() string { return defaultDirNamed("blockfrost-ipfs-backup") }
+
+// defaultDirNamed is the folder called name in the user's Documents folder,
+// or in the home folder when there is none.
+func defaultDirNamed(name string) string {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return "blockfrost-ipfs-backup"
+		return name
 	}
 	docs := filepath.Join(home, "Documents")
 	if fi, err := os.Stat(docs); err == nil && fi.IsDir() {
-		return filepath.Join(docs, "blockfrost-ipfs-backup")
+		return filepath.Join(docs, name)
 	}
-	return filepath.Join(home, "blockfrost-ipfs-backup")
+	return filepath.Join(home, name)
 }
 
 func chooseDir(u *UI, given string) (string, error) {
+	return chooseDirAt(u, given, defaultDir())
+}
+
+// chooseDirAt asks for the working folder, offering def, or checks the one
+// given, and creates it.
+func chooseDirAt(u *UI, given, def string) (string, error) {
 	dir := given
 	if dir != "" && secretShape(dir) != notASecret && !existingHexFolder(dir) {
 		// A secret given as the folder would become a folder name, on
@@ -344,27 +372,35 @@ func chooseDir(u *UI, given string) (string, error) {
 		return "", errors.New("the folder given looks like a secret, so it was not used")
 	}
 	if dir == "" {
-		def := defaultDir()
 		u.Say("The backup, a record of progress and the final report are kept in one")
 		u.Say("folder. Press Enter to use the folder shown, or type a different one.")
-		for tries := 0; ; tries++ {
+		for tries := 0; ; {
 			var err error
 			dir, err = u.Ask("Folder", def)
 			if err != nil {
 				return "", err
 			}
 			if existingHexFolder(dir) || !refuseSecret(u, dir, "a folder", "Type the folder to keep the backup in,\nor press Enter to use the one shown.") {
-				break
+				if !syncedFolder(u, resolveDir(dir)) {
+					break
+				}
+				// The user wants another folder. If the one offered is the
+				// synced one, offer the same name directly in the home folder.
+				if syncRoot(resolveDir(def)) != "" {
+					if home, err := os.UserHomeDir(); err == nil {
+						def = filepath.Join(home, filepath.Base(def))
+					}
+				}
+				continue
 			}
-			if tries == 2 {
+			if tries++; tries == 3 {
 				return "", errors.New("no folder was given")
 			}
 		}
 	}
-	dir = expandHome(strings.Trim(dir, `"'`))
-	abs, err := filepath.Abs(dir)
-	if err == nil {
-		dir = abs
+	dir = resolveDir(dir)
+	if given != "" {
+		warnSynced(u, dir)
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		u.Say("Cannot create the folder %s: %v", dir, err)
@@ -372,6 +408,15 @@ func chooseDir(u *UI, given string) (string, error) {
 	}
 	u.Say("Using %s", dir)
 	return dir, nil
+}
+
+// resolveDir makes the folder as typed into an absolute path.
+func resolveDir(dir string) string {
+	dir = expandHome(strings.Trim(dir, `"'`))
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	return dir
 }
 
 func expandHome(p string) string {

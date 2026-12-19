@@ -1,7 +1,8 @@
 // Command repinit backs up the files a user pinned with Blockfrost's IPFS
-// service, as verified CAR files on their own disk, before the service
-// closes, and pins the backups on Filebase, on Pinata, on the user's own
-// IPFS node, or on several of these.
+// service, or the files of the tokens in a wallet or under a policy, as
+// verified CAR files on their own disk, before the service closes. It pins
+// Blockfrost backups on Filebase, on Pinata, on the user's own IPFS node, or
+// on several of these.
 package main
 
 import (
@@ -58,6 +59,8 @@ func main() {
 		SetAsideAfter: 5,
 		Version:       version,
 		BlockfrostURL: os.Getenv("REPINIT_BLOCKFROST_URL"),
+		KoiosURL:      os.Getenv("REPINIT_KOIOS_URL"),
+		KoiosToken:    strings.TrimSpace(os.Getenv("REPINIT_KOIOS_TOKEN")),
 	}
 	switch g := strings.TrimSpace(*gateways); {
 	case g == "":

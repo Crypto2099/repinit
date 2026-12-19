@@ -29,7 +29,7 @@ func TestPinataPlanCountsOnlyWhatTheUploadTakes(t *testing.T) {
 	}
 	bf := fakeBlockfrost(t, pins, files)
 	fp := testutil.NewFakePinata(t, pinataJWT)
-	out := run(t, pinataOpts(t.TempDir(), bf.URL, fp), secretID+"\ny\n"+pinataJWT+"\n\n\n")
+	out := runNew(t, pinataOpts(t.TempDir(), bf.URL, fp), secretID+"\ny\n"+pinataJWT+"\n\n\n")
 	for _, s := range []string{
 		"Looking through 2 backed-up files to see which Pinata's upload can take...",
 		"2 were made with settings Pinata's upload does not offer",

@@ -102,6 +102,25 @@ func (u *UI) YesNo(prompt string, def bool) (bool, error) {
 	}
 }
 
+// Confirm asks a yes or no question that has no default: an empty line asks
+// again, so that the Enter which ends a paste cannot answer it.
+func (u *UI) Confirm(prompt string) (bool, error) {
+	for {
+		fmt.Fprintf(u.out, "%s [y/n]: ", prompt)
+		s, err := u.readLine()
+		if err != nil {
+			return false, err
+		}
+		switch strings.ToLower(s) {
+		case "y", "yes":
+			return true, nil
+		case "n", "no":
+			return false, nil
+		}
+		u.Say("Please type y for yes or n for no.")
+	}
+}
+
 // Secret reads a line without showing it on screen. Some terminals, such as
 // Git Bash on Windows, do not let a program hide typing; the user is told
 // before typing rather than finding out after.
