@@ -137,3 +137,42 @@ func TestACutGatewayFinishesTheFile(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// Blocks the check kept count when a gateway's answer is cut short: with
+// the root and ten leaves already held, the resumed requests start at the
+// eleventh leaf, not at the third.
+func TestKeptBlocksShortenTheRequestsAfterACut(t *testing.T) {
+	noPace(t)
+	dag := testutil.NewMemDAG()
+	c := testutil.ImportFile(t, dag, testutil.RandomBytes(9, 20*(256<<10)), testutil.KuboDefault)
+	links, _ := carfile.Links(c, mustGet(t, dag, c))
+	dir := filepath.Join(t.TempDir(), "work")
+	kept := filepath.Join(dir, blocksDirName)
+	if err := os.MkdirAll(kept, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range append([]cid.Cid{c}, links[:10]...) {
+		if err := writeBlock(kept, b, mustGet(t, dag, b)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var cars atomic.Int64
+	gw := carGateway(t, dag, func(rw http.ResponseWriter, r *http.Request, id cid.Cid) {
+		rw.Header().Set("Content-Type", "application/vnd.ipld.car; version=1")
+		if cars.Add(1) == 1 {
+			rw.Write(testutil.CARWith(t, dag, []cid.Cid{id}, c, links[0], links[1]))
+			return
+		}
+		rw.Write(testutil.CAR(t, dag, id))
+	})
+	in := writeScan(t, []record{{Fingerprint: fp(1), FingerprintMatches: true, PolicyID: "p", AssetName: "01", References: []refRecord{ipfsRef("image", c, "", "")}}})
+	if out, code := runBk(t, dir, "-in", in, "-gateways", gw, "-router", "none", "-max-size", "1GB"); code != 0 {
+		t.Fatal(out)
+	}
+	if n := cars.Load(); n > 11 {
+		t.Errorf("%d CAR requests, want at most 11", n)
+	}
+	if _, err := carfile.VerifyFile(filepath.Join(dir, filepath.FromSlash(manifest.CARPath(c.String()))), c); err != nil {
+		t.Error(err)
+	}
+}
