@@ -587,12 +587,20 @@ func TestResumeRepeatedBlocksAreBounded(t *testing.T) {
 }
 
 // A request that brings the last blocks finishes the DAG even when it then
-// ends in an error, and the source that sent them is the one named.
+// ends in an error (here a full spool, from blocks of another file past the
+// limit), and the source that sent them is the one named, and a source after
+// it is not asked.
 func TestResumeLastBlocksThenAnErrorStillFinish(t *testing.T) {
 	d := testutil.NewMemDAG()
 	root, all := flatFile(t, d, 14)
-	// All 21 blocks, then a block of another file past a small limit.
-	extra := testutil.ImportFile(t, d, testutil.RandomBytes(140, 3000), testutil.Params{ChunkSize: 1000, MaxLinks: 174})
+	var dagBytes int64
+	for _, c := range all {
+		b, _ := d.Get(c)
+		dagBytes += int64(len(b))
+	}
+	// Another file of 5 MiB: more than the 4 MiB a spool is offered beyond
+	// its limit.
+	extra := testutil.ImportFile(t, d, testutil.RandomBytes(140, 5<<20), testutil.KuboDefault)
 	var ex []cid.Cid
 	carfile.Walk(extra, d, func(c cid.Cid, _ []byte) error { ex = append(ex, c); return nil })
 	a := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
@@ -600,18 +608,141 @@ func TestResumeLastBlocksThenAnErrorStillFinish(t *testing.T) {
 		rw.Write(testutil.CARWith(t, d, []cid.Cid{root}, append(append([]cid.Cid{}, all...), ex...)...))
 	}))
 	defer a.Close()
+	for _, second := range []bool{false, true} {
+		b := newCutGW(t, d)
+		gc := gateway.New(a.URL)
+		gc.Pace, gc.Backoff = 0, 0
+		srcs := []backup.Source{backup.GatewaySource{G: gc}}
+		if second {
+			srcs = append(srcs, b.source())
+		}
+		m := pinned(t, root)
+		res, _ := run(t, m, backup.Config{
+			Sources: srcs, Resume: true,
+			Limit: func(*manifest.Pin) int64 { return dagBytes + 1000 },
+		})
+		if res.BackedUp != 1 || len(b.requests()) != 0 {
+			t.Fatalf("second %v: %+v; the second gateway was asked %v", second, res, b.requests())
+		}
+		if src := backupOf(m, root.String()).Source; strings.Contains(src, strings.TrimPrefix(b.srv.URL, "http://")) {
+			t.Fatalf("source %q names a gateway that was never asked", src)
+		}
+	}
+}
+
+// Under a tight limit, a second gateway's whole-file answer sends the blocks
+// already kept again; it is not held to what the CID has left, only a
+// resumed request is.
+func TestResumeSecondGatewayWholeAnswerUnderATightLimit(t *testing.T) {
+	d := testutil.NewMemDAG()
+	root, all := flatFile(t, d, 15)
+	var dagBytes int64
+	for _, c := range all {
+		b, _ := d.Get(c)
+		dagBytes += int64(len(b))
+	}
+	a := newCutGW(t, d)
+	a.lacks[all[15].String()] = true // keeps 15 blocks
 	b := newCutGW(t, d)
-	gc := gateway.New(a.URL)
+	m := pinned(t, root)
+	res, _ := run(t, m, backup.Config{
+		Sources: []backup.Source{a.source(), b.source()}, Resume: true,
+		Limit: func(*manifest.Pin) int64 { return dagBytes + 1000 },
+	})
+	if res.BackedUp != 1 {
+		t.Fatalf("%+v: %+v", res, backupOf(m, root.String()))
+	}
+}
+
+// repeatingGW answers the first request for the root with its first cutAfter
+// blocks and then cuts, and every request with the blocks it asks for and
+// then repeats of one held block until extra bytes more have been sent; it
+// ends cleanly except for the cut. extra(n) is called with the request's
+// number.
+func repeatingGW(t *testing.T, d *testutil.MemDAG, all []cid.Cid, cutAfter int, extra func(n int) int) *httptest.Server {
+	var mu sync.Mutex
+	n := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		c := cid.MustParse(strings.TrimPrefix(r.URL.Path, "/ipfs/"))
+		mu.Lock()
+		n++
+		k := n
+		mu.Unlock()
+		var order []cid.Cid
+		carfile.Walk(c, d, func(b cid.Cid, _ []byte) error { order = append(order, b); return nil })
+		cut := k == 1 && len(order) > cutAfter
+		if cut {
+			order = order[:cutAfter]
+		}
+		hdr := testutil.CARWith(t, d, []cid.Cid{c})
+		body := testutil.CARWith(t, d, []cid.Cid{c}, order...)
+		sec := testutil.CARWith(t, d, []cid.Cid{c}, all[1])[len(hdr):]
+		rw.Header().Set("Content-Type", "application/vnd.ipld.car; version=1")
+		if cut {
+			rw.Header().Set("Content-Length", "99999999")
+		}
+		rw.Write(body)
+		bd, _ := d.Get(all[1])
+		for sent := 0; sent < extra(k); sent += len(bd) { // counted as the spool does
+			if _, err := rw.Write(sec); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// A resumed request is held to the limit less what the CID already holds,
+// with the 4 MiB beyond it: an answer between that and the whole limit is
+// refused.
+func TestResumeResumedRequestIsHeldToWhatIsLeft(t *testing.T) {
+	const slack = 4 << 20 // what a spool is offered beyond its limit
+	d := testutil.NewMemDAG()
+	root, all := flatFile(t, d, 16)
+	var kept int64
+	for _, c := range all[:10] {
+		b, _ := d.Get(c)
+		kept += int64(len(b))
+	}
+	const limit = 100_000
+	// Request 2 sends a whole limit's worth plus slack, less half of what
+	// is kept: over the reduced limit, under the full one.
+	srv := repeatingGW(t, d, all, 10, func(n int) int {
+		if n == 2 {
+			return limit + slack - int(kept/2)
+		}
+		return 0
+	})
+	gc := gateway.New(srv.URL)
 	gc.Pace, gc.Backoff = 0, 0
 	m := pinned(t, root)
 	res, _ := run(t, m, backup.Config{
-		Sources: []backup.Source{backup.GatewaySource{G: gc}, b.source()}, Resume: true,
-		Limit: func(*manifest.Pin) int64 { return 20_000 + 5000 },
+		Sources: []backup.Source{backup.GatewaySource{G: gc}}, Resume: true,
+		Limit: func(*manifest.Pin) int64 { return limit },
 	})
-	if res.BackedUp != 1 || len(b.requests()) != 0 {
-		t.Fatalf("%+v; the second gateway was asked %v", res, b.requests())
+	b := backupOf(m, root.String())
+	if res.Failed != 1 || !strings.Contains(b.Attempts[len(b.Attempts)-1].Error, "more data than this CID should need") {
+		t.Fatalf("%+v: %+v", res, b)
 	}
-	if src := backupOf(m, root.String()).Source; strings.Contains(src, strings.TrimPrefix(b.srv.URL, "http://")) {
-		t.Fatalf("source %q names a gateway that was never asked", src)
+}
+
+// All the requests for one CID together may read twice its limit and a
+// little more, however small each is.
+func TestResumeReadBudgetEndsALoopThatKeepsMakingProgress(t *testing.T) {
+	d := testutil.NewMemDAG()
+	root, all := flatFile(t, d, 17)
+	const limit = 100_000
+	// Every request reads 3 MiB, under its own limit, and brings one block.
+	srv := repeatingGW(t, d, all, 3, func(int) int { return 3 << 20 })
+	gc := gateway.New(srv.URL)
+	gc.Pace, gc.Backoff = 0, 0
+	m := pinned(t, root)
+	res, _ := run(t, m, backup.Config{
+		Sources: []backup.Source{backup.GatewaySource{G: gc}}, Resume: true,
+		Limit: func(*manifest.Pin) int64 { return limit },
+	})
+	if res.Failed != 1 {
+		t.Fatalf("%+v: %+v", res, backupOf(m, root.String()))
 	}
 }

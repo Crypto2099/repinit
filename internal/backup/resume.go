@@ -264,7 +264,9 @@ func (r *runner) fillOnce(ctx context.Context, f Filler, target cid.Cid, c strin
 	// everything a request is sent, repeats and unrelated blocks included.
 	if limit > 0 {
 		left := limit
-		if stt.spool != nil {
+		// A request for the root is a whole-DAG request and sends the kept
+		// blocks again, so only a resumed request is held to what is left.
+		if stt.spool != nil && !target.Equals(rootOf(c)) {
 			left -= stt.spool.Bytes()
 		}
 		scratch.SetLimit(max(left, 1))
