@@ -3,6 +3,7 @@ package backup_test
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -546,8 +548,7 @@ func TestResumeIdentityCIDIsBackedUp(t *testing.T) {
 func TestResumeRepeatedBlocksAreBounded(t *testing.T) {
 	d := testutil.NewMemDAG()
 	root, all := flatFile(t, d, 13)
-	var mu sync.Mutex
-	var sent int64
+	var readN atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		c := cid.MustParse(strings.TrimPrefix(r.URL.Path, "/ipfs/"))
 		rw.Header().Set("Content-Type", "application/vnd.ipld.car; version=1")
@@ -559,29 +560,26 @@ func TestResumeRepeatedBlocksAreBounded(t *testing.T) {
 			if _, err := rw.Write(sec); err != nil {
 				return
 			}
-			mu.Lock()
-			sent += int64(len(sec))
-			mu.Unlock()
 		}
 	}))
 	defer srv.Close()
 	for _, resume := range []bool{false, true} {
-		mu.Lock()
-		sent = 0
-		mu.Unlock()
+		readN.Store(0)
 		gc := gateway.New(srv.URL)
 		gc.Pace, gc.Backoff = 0, 0
+		gc.HTTP.Transport = &countRT{n: &readN}
 		m := pinned(t, root)
 		m.Update(func(m *manifest.Manifest) error { m.Get(root.String()).Size = 20_000; return nil })
 		res, _ := run(t, m, backup.Config{
 			Sources: []backup.Source{backup.GatewaySource{G: gc}}, Resume: resume,
 			Limit: func(*manifest.Pin) int64 { return 100_000 },
 		})
-		mu.Lock()
-		got := sent
-		mu.Unlock()
+		// What counts is what the client read. The server's own count also
+		// holds bytes it wrote into socket buffers after the client had
+		// stopped reading, which varies with the machine.
+		got := readN.Load()
 		if res.Failed != 1 || got > 12<<20 {
-			t.Fatalf("resume %v: %+v, the gateway sent %d bytes", resume, res, got)
+			t.Fatalf("resume %v: %+v, the client read %d bytes", resume, res, got)
 		}
 	}
 }
@@ -745,4 +743,26 @@ func TestResumeReadBudgetEndsALoopThatKeepsMakingProgress(t *testing.T) {
 	if res.Failed != 1 {
 		t.Fatalf("%+v: %+v", res, backupOf(m, root.String()))
 	}
+}
+
+// countRT counts the bytes the client reads from response bodies.
+type countRT struct{ n *atomic.Int64 }
+
+func (c *countRT) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := http.DefaultTransport.RoundTrip(r)
+	if err == nil {
+		resp.Body = &countBody{ReadCloser: resp.Body, n: c.n}
+	}
+	return resp, err
+}
+
+type countBody struct {
+	io.ReadCloser
+	n *atomic.Int64
+}
+
+func (b *countBody) Read(p []byte) (int, error) {
+	k, err := b.ReadCloser.Read(p)
+	b.n.Add(int64(k))
+	return k, err
 }
