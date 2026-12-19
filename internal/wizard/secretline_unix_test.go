@@ -38,6 +38,19 @@ func readable(fd int, d time.Duration) bool {
 	return n > 0
 }
 
+// shownWithProbe is shown after the slave side writes a marker, and fails
+// if the marker does not come through: a check that nothing was echoed
+// means nothing unless the master side can be read at all.
+func shownWithProbe(t *testing.T, m, s *os.File) string {
+	t.Helper()
+	s.WriteString("probe-visible\n")
+	out := shown(t, m)
+	if !strings.Contains(out, "probe-visible") {
+		t.Fatalf("the master side did not show the probe, so an empty echo proves nothing: %q", out)
+	}
+	return out
+}
+
 func pending(t *testing.T, fd int) bool {
 	t.Helper()
 	return readable(fd, 100*time.Millisecond)
@@ -59,7 +72,7 @@ func TestReadSecretLineOnAPtyDiscardsTheRestOfAPaste(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 		m.WriteString("addr1first\r")
 		m.WriteString("word2 word3\rword4\r")
-		time.Sleep(80 * time.Millisecond)
+		time.Sleep(35 * time.Millisecond)
 		m.WriteString("late5 late6\rlate7\r")
 	}()
 	type res struct {
@@ -77,7 +90,7 @@ func TestReadSecretLineOnAPtyDiscardsTheRestOfAPaste(t *testing.T) {
 	if r.err != nil || string(r.b) != "addr1first" {
 		t.Fatalf("got %q, %v", r.b, r.err)
 	}
-	if out := shown(t, m); strings.Contains(out, "addr1") || strings.Contains(out, "word") || strings.Contains(out, "late") {
+	if out := shownWithProbe(t, m, s); strings.Contains(out, "addr1") || strings.Contains(out, "word") || strings.Contains(out, "late") {
 		t.Errorf("the terminal echoed the paste: %q", out)
 	}
 	if pending(t, fd) {
@@ -105,7 +118,7 @@ func TestReadSecretLineOnAPtyTypedLine(t *testing.T) {
 	if d := time.Since(start); d > 2*time.Second {
 		t.Errorf("took %v", d)
 	}
-	if out := shown(t, m); strings.Contains(out, "stake1") {
+	if out := shownWithProbe(t, m, s); strings.Contains(out, "stake1") {
 		t.Errorf("echoed: %q", out)
 	}
 }
