@@ -34,13 +34,14 @@ func (g *Client) GiveTurn() uint64 {
 }
 
 // RefuseTurn records a refusal of the request that had turn seq, and
-// reports whether it was news, that is, set the rest and counted.
+// reports whether it was news: whether it counted among the refusals in a
+// row, which only a fresh refusal does.
 func (g *Client) RefuseTurn(seq uint64) (news bool) {
 	g.mu.Lock()
-	before := g.slowed
+	before := g.inRow
 	g.mu.Unlock()
 	g.refused(seq, 0, false, time.Now())
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.slowed != before
+	return g.inRow != before
 }

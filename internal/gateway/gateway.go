@@ -293,8 +293,8 @@ func (g *Client) waits() bool {
 }
 
 // turn waits until the gateway may be sent another request, and returns the
-// number the turn was given (they count up from one). holding says the caller is the refused Fetch
-// whose turn it is to ask again. When the gateway is being left alone and
+// number the turn was given (they count up from one). holding says the
+// caller is the refused Fetch whose turn it is to ask again. When the gateway is being left alone and
 // is not waited for, turn returns an ErrNotAsked error at once.
 func (g *Client) turn(ctx context.Context, holding bool) (uint64, error) {
 	for {
@@ -473,7 +473,12 @@ func (g *Client) fetch(ctx context.Context, c cid.Cid, s *carfile.Store, answere
 			return fmt.Errorf("transfer stalled for %s", g.Idle)
 		}
 		if body.cut(err) {
-			return fmt.Errorf("%w after %d blocks: %w", ErrCutOff, s.Len()-before, err)
+			n := s.Len() - before
+			blocks := "blocks"
+			if n == 1 {
+				blocks = "block"
+			}
+			return fmt.Errorf("%w after %d %s: %w", ErrCutOff, n, blocks, err)
 		}
 		return err
 	}
