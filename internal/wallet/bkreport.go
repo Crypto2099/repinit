@@ -19,12 +19,31 @@ import (
 	"github.com/crypto2099/repinit/internal/netutil"
 )
 
-func buildReport(p *bplan, checks map[string]*checkRec, sel *selection, rows []indexRow, m *manifest.Manifest, bres *backup.Result, o bkOptions) string {
+// Advice is the words of the report that name what the reader can do next.
+// The command's are in terms of its flags.
+type Advice struct {
+	// NotRun is said under BACKUP when the backup was not run.
+	NotRun string
+	// Other is said after the count of references listed for the user to
+	// decide.
+	Other string
+	// OverSize names a backup that failed for being larger than expected.
+	OverSize string
+}
+
+// CommandAdvice is the advice the walletscan command gives.
+var CommandAdvice = Advice{
+	NotRun:   "Not run (-check-only).",
+	Other:    "To back some up, run again with -other and a file of the references you want.",
+	OverSize: "larger than the root block said, or over -max-size",
+}
+
+func buildReport(p *bplan, checks map[string]*checkRec, sel *selection, rows []indexRow, m *manifest.Manifest, bres *backup.Result, dir string, adv Advice) string {
 	var b strings.Builder
 	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
 
 	w("Wallet backup report, %s", time.Now().UTC().Format("2006-01-02 15:04 UTC"))
-	w("Folder: %s", o.dir)
+	w("Folder: %s", dir)
 	w("")
 
 	// Assets.
@@ -99,7 +118,7 @@ func buildReport(p *bplan, checks map[string]*checkRec, sel *selection, rows []i
 	// Backup.
 	w("BACKUP")
 	if bres == nil {
-		w("  Not run (-check-only).")
+		w("  %s", adv.NotRun)
 	} else {
 		w("  %d distinct CIDs to back up; %d already done, %d backed up now, %d failed, %d not reached.",
 			len(sel.backup), bres.AlreadyDone, bres.BackedUp, bres.Failed, bres.Remaining)
@@ -110,7 +129,7 @@ func buildReport(p *bplan, checks map[string]*checkRec, sel *selection, rows []i
 		m.View(func(m *manifest.Manifest) {
 			for _, pp := range m.Pins {
 				if pp.Backup != nil && pp.Backup.Status == manifest.BackupFailed && len(pp.Backup.Attempts) > 0 {
-					reasons[failureClass(pp.Backup.Attempts)]++
+					reasons[failureClass(pp.Backup.Attempts, adv)]++
 				}
 			}
 		})
@@ -169,7 +188,7 @@ func buildReport(p *bplan, checks map[string]*checkRec, sel *selection, rows []i
 	}
 	w("LISTED FOR YOU TO DECIDE (%s)", othersName)
 	w("  %d IPFS references outside image, files and logo, %d of them in a CIP-68 datum's extra fields.", listed, listedExtra)
-	w("  %d distinct ones found, %s in all. To back some up, run again with -other and a file of the references you want.", listedFound, human(listedBytes))
+	w("  %d distinct ones found, %s in all. %s", listedFound, human(listedBytes), adv.Other)
 	w("")
 
 	// Lists, by asset.
@@ -249,7 +268,7 @@ func routingClass(c *checkRec) string {
 }
 
 // failureClass names why a backup failed, from the last source's error.
-func failureClass(at []manifest.Attempt) string {
+func failureClass(at []manifest.Attempt, adv Advice) string {
 	e := strings.ToLower(at[len(at)-1].Error)
 	switch {
 	case strings.Contains(e, "too many requests") || strings.Contains(e, "limiting"):
@@ -261,7 +280,7 @@ func failureClass(at []manifest.Attempt) string {
 	case strings.Contains(e, "http 404") || strings.Contains(e, "http 504") || strings.Contains(e, "could not find"):
 		return "the gateway could not find it this time"
 	case strings.Contains(e, "limit") || strings.Contains(e, "too large") || strings.Contains(e, "more data than"):
-		return "larger than the root block said, or over -max-size"
+		return adv.OverSize
 	case strings.Contains(e, "larger than 2 mib"):
 		return "a block over 2 MiB"
 	}

@@ -52,6 +52,7 @@ const (
 	indexName     = "index.csv"
 	othersName    = "others.csv"
 	reportName    = "report.txt"
+	scanTextName  = "scan.txt"
 	lockName      = "repinit.lock"
 )
 
@@ -67,20 +68,30 @@ const (
 // testPace, set by tests, replaces the pace of every client.
 var testPace *time.Duration
 
-type bkOptions struct {
-	in, dir      string
-	gateways     []string
-	router       string
-	kubo         string
-	maxSize      int64
-	other        string
-	concurrency  int
-	checkWorkers int
-	recheck      bool
-	checkOnly    bool
-	web          bool
-	idleFound    time.Duration
-	idleNobody   time.Duration
+// Options says what a backup session does and where it keeps its files.
+type Options struct {
+	// In is a scan's JSONL output, copied into Dir as scan.jsonl.
+	In, Dir      string
+	Gateways     []string
+	Router       string
+	Kubo         string
+	MaxSize      int64
+	Other        string
+	Concurrency  int
+	CheckWorkers int
+	Recheck      bool
+	CheckOnly    bool
+	Web          bool
+	IdleFound    time.Duration
+	IdleNobody   time.Duration
+	// Reverify makes the backup stage check CARs it already holds again.
+	Reverify bool
+	// OnEvent, if set, receives the backup stage's events in place of the
+	// lines the command prints.
+	OnEvent func(backup.Event)
+	// OnCheck, if set, is called for every target the check finishes, beside
+	// the line the check prints.
+	OnCheck func(CheckEvent)
 }
 
 // bref is one reference of one asset.
@@ -381,26 +392,26 @@ func backupMain(args []string, stdout, stderr io.Writer) int {
 		fs.Usage()
 		return 2
 	}
-	o := bkOptions{
-		in: *in, dir: *dir, kubo: *kuboAddr, other: *other,
-		concurrency: max(*conc, 1), checkWorkers: max(*workers, 1),
-		recheck: *recheck, checkOnly: *checkOnly, web: *web,
-		idleFound: 30 * time.Second, idleNobody: 15 * time.Second,
+	o := Options{
+		In: *in, Dir: *dir, Kubo: *kuboAddr, Other: *other,
+		Concurrency: max(*conc, 1), CheckWorkers: max(*workers, 1),
+		Recheck: *recheck, CheckOnly: *checkOnly, Web: *web,
+		IdleFound: 30 * time.Second, IdleNobody: 15 * time.Second,
 	}
 	if *router != "none" && *router != "" {
-		o.router = strings.TrimRight(*router, "/")
+		o.Router = strings.TrimRight(*router, "/")
 	}
 	for _, g := range strings.Split(*gws, ",") {
 		if g = strings.TrimSpace(g); g != "" {
-			o.gateways = append(o.gateways, strings.TrimRight(g, "/"))
+			o.Gateways = append(o.Gateways, strings.TrimRight(g, "/"))
 		}
 	}
-	if len(o.gateways) == 0 && o.kubo == "" {
+	if len(o.Gateways) == 0 && o.Kubo == "" {
 		fmt.Fprintln(stderr, "Give at least one gateway or -kubo.")
 		return 2
 	}
 	var err error
-	if o.maxSize, err = parseSize(*maxSize); err != nil {
+	if o.MaxSize, err = parseSize(*maxSize); err != nil {
 		fmt.Fprintln(stderr, "-max-size takes a size such as 100MB.")
 		return 2
 	}
@@ -414,111 +425,29 @@ func backupMain(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func runBackup(ctx context.Context, o bkOptions, out io.Writer) error {
-	if err := os.MkdirAll(o.dir, 0o755); err != nil {
-		return err
-	}
-	lock, err := fsutil.TryLock(filepath.Join(o.dir, lockName))
-	if err != nil {
-		return fmt.Errorf("another run is using %s: %w", o.dir, err)
-	}
-	defer lock.Unlock()
-
-	scanCopy := filepath.Join(o.dir, scanCopyName)
-	if o.in != "" {
-		if err := copyFile(o.in, scanCopy); err != nil {
-			return fmt.Errorf("could not keep the scan in the folder: %w", err)
-		}
-	}
-	records, err := readRecords(scanCopy)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return errors.New("the folder holds no scan yet; give -in")
-		}
-		return err
-	}
-	choose, err := otherChoice(o.other)
+func runBackup(ctx context.Context, o Options, out io.Writer) error {
+	s, err := OpenSession(o, out)
 	if err != nil {
 		return err
 	}
-	p := buildPlan(records, choose)
-	fmt.Fprintf(out, "%d assets, %d references, %d distinct IPFS targets.\n", len(records), len(p.refs), len(p.targets))
-
-	clients := make([]*gateway.Client, len(o.gateways))
-	for i, g := range o.gateways {
-		clients[i] = gateway.New(g)
-		if testPace != nil {
-			clients[i].Pace, clients[i].Backoff = *testPace, *testPace
-		}
+	defer s.Close()
+	if _, err := s.ReadScan(); err != nil {
+		return err
 	}
-	var rc *routing.Client
-	if o.router != "" {
-		rc = routing.New(o.router)
-		if testPace != nil {
-			rc.Pace = *testPace
-		}
+	if err := s.Check(ctx); err != nil {
+		return err
 	}
-
-	var node *kubo.Client
-	if o.kubo != "" {
-		if node, err = kubo.New(o.kubo); err != nil {
-			return fmt.Errorf("-kubo: %w", err)
-		}
+	if _, err := s.Select(ctx); err != nil {
+		return err
 	}
-	var askers []blockAsker
-	for _, g := range clients {
-		askers = append(askers, gatewayAsker{g})
+	if err := s.Backup(ctx); err != nil {
+		return err
 	}
-	if node != nil {
-		askers = append(askers, kuboAsker{node})
+	if err := s.NameFiles(ctx); err != nil {
+		return err
 	}
-	ck := &checker{
-		dir: o.dir, gateways: clients, askers: askers, router: rc, workers: o.checkWorkers,
-		idleFound: o.idleFound, idleNobody: o.idleNobody, out: out,
-	}
-	checks, err := ck.run(ctx, p.targets, o.recheck)
+	rep, err := s.Report(CommandAdvice)
 	if err != nil {
-		return err
-	}
-
-	sel := selectTargets(p, checks, o.maxSize)
-	printSelection(out, sel, o)
-	if err := writeOthers(o.dir, p, checks); err != nil {
-		return err
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-
-	m, err := manifest.Open(o.dir)
-	if err != nil {
-		return err
-	}
-	var bres *backup.Result
-	if !o.checkOnly {
-		if err := checkSpace(o.dir, sel); err != nil {
-			return err
-		}
-		if err := addPins(m, sel); err != nil {
-			return err
-		}
-		res, err := runStage(ctx, o, m, sel, clients, node, out)
-		if err != nil {
-			return err
-		}
-		bres = &res
-	}
-
-	nf := &namer{dir: o.dir, m: m, p: p, checks: checks, sel: sel, web: o.web && !o.checkOnly, maxSize: o.maxSize, out: out}
-	rows, err := nf.run(ctx)
-	if err != nil {
-		return err
-	}
-	if err := writeIndex(o.dir, rows); err != nil {
-		return err
-	}
-	rep := buildReport(p, checks, sel, rows, m, bres, o)
-	if err := writeReport(o.dir, rep); err != nil {
 		return err
 	}
 	fmt.Fprintln(out)
@@ -592,7 +521,7 @@ func selectTargets(p *bplan, checks map[string]*checkRec, maxSize int64) *select
 	return s
 }
 
-func printSelection(out io.Writer, s *selection, o bkOptions) {
+func printSelection(out io.Writer, s *selection, o Options) {
 	counts := map[string]int{}
 	for _, v := range s.state {
 		counts[v]++
@@ -610,8 +539,8 @@ func printSelection(out io.Writer, s *selection, o bkOptions) {
 	for _, k := range keys {
 		fmt.Fprintf(out, "  targets %s: %d\n", k, counts[k])
 	}
-	if o.maxSize > 0 {
-		fmt.Fprintf(out, "Content over %s is left out and listed in %s and %s.\n", human(o.maxSize), indexName, reportName)
+	if o.MaxSize > 0 {
+		fmt.Fprintf(out, "Content over %s is left out and listed in %s and %s.\n", human(o.MaxSize), indexName, reportName)
 	}
 }
 
@@ -668,8 +597,8 @@ func addPins(m *manifest.Manifest, s *selection) error {
 // runStage backs up this run's selection only: pins an earlier run added
 // under other choices (-other, a higher -max-size) are left as they are.
 // No CID is accepted past -max-size, whatever its root block declared.
-func runStage(ctx context.Context, o bkOptions, m *manifest.Manifest, sel *selection, clients []*gateway.Client, node *kubo.Client, out io.Writer) (backup.Result, error) {
-	sources := []backup.Source{localSource{dir: filepath.Join(o.dir, blocksDirName)}}
+func runStage(ctx context.Context, o Options, m *manifest.Manifest, sel *selection, clients []*gateway.Client, node *kubo.Client, out io.Writer) (backup.Result, error) {
+	sources := []backup.Source{localSource{dir: filepath.Join(o.Dir, blocksDirName)}}
 	for _, g := range clients {
 		sources = append(sources, backup.GatewaySource{G: g})
 	}
@@ -680,14 +609,19 @@ func runStage(ctx context.Context, o bkOptions, m *manifest.Manifest, sel *selec
 	for _, b := range sel.backup {
 		chosen[b.CID] = true
 	}
+	onEvent := o.OnEvent
+	if onEvent == nil {
+		onEvent = func(e backup.Event) { showBackupEvent(out, e) }
+	}
 	started := time.Now()
 	res, err := backup.Run(ctx, m, backup.Config{
 		Sources:       sources,
-		Concurrency:   o.concurrency,
+		Concurrency:   o.Concurrency,
 		SetAsideAfter: 5,
 		Select:        func(p *manifest.Pin) bool { return chosen[p.CID] },
-		MaxBytes:      max(o.maxSize, 0),
-		OnEvent:       func(e backup.Event) { showBackupEvent(out, e) },
+		MaxBytes:      max(o.MaxSize, 0),
+		Reverify:      o.Reverify,
+		OnEvent:       onEvent,
 	})
 	fmt.Fprintf(out, "Backup: %d already done, %d backed up, %d failed, %d not reached, in %s.\n",
 		res.AlreadyDone, res.BackedUp, res.Failed, res.Remaining, time.Since(started).Round(time.Second))

@@ -120,6 +120,8 @@ type checker struct {
 	idleFound  time.Duration // a block's timeout when somebody announces it
 	idleNobody time.Duration // and when nobody does
 	out        io.Writer
+	// onCheck, if set, is called for every target finished, beside show.
+	onCheck func(CheckEvent)
 
 	mu   sync.Mutex
 	file *os.File
@@ -190,6 +192,9 @@ func (ck *checker) run(ctx context.Context, targets []*btarget, recheck bool) (m
 				}
 				ck.done++
 				ck.show(rec, ck.done, len(todo))
+				if ck.onCheck != nil {
+					ck.onCheck(CheckEvent{Done: ck.done, Total: len(todo), Root: rec.Root, Path: rec.Path, Found: rec.Found, Limited: rec.Limited, PathError: rec.PathError, Kind: rec.Kind, Bytes: rec.DAGBytes})
+				}
 				ck.mu.Unlock()
 			}
 		}()

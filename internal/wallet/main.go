@@ -194,7 +194,11 @@ func realMain(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	if err := scan(ctx, c, o, outs); err != nil {
+	var stakes, payments []string
+	if o.policy == "" {
+		stakes, payments = plan(stdout, o, hostName(c.BaseURL), "are")
+	}
+	if _, err := scan(ctx, c, o, outs, stakes, payments); err != nil {
 		fmt.Fprintln(stdout)
 		if errors.Is(err, context.Canceled) {
 			fmt.Fprintln(stdout, "The scan was interrupted; nothing more was sent.")
@@ -236,7 +240,10 @@ func readAddresses(r io.Reader, prompt io.Writer) ([]string, error) {
 	return words, sc.Err()
 }
 
-func scan(ctx context.Context, c *koios.Client, o options, outs outputs) error {
+// scan reads the assets of o (the stake and payment addresses to send come
+// from route) and writes their records and summary to outs. It returns the
+// statistics it gathered, also after a stop.
+func scan(ctx context.Context, c *koios.Client, o options, outs outputs, stakes, payments []string) (*stats, error) {
 	w := outs.stdout
 	st := newStats()
 	c.Note = func(s string) {
@@ -250,21 +257,20 @@ func scan(ctx context.Context, c *koios.Client, o options, outs outputs) error {
 		fmt.Fprintf(w, "Asking %s for the assets of policy %s.\n", host, o.policy)
 		var err error
 		if hs, err = c.PolicyAssets(ctx, o.policy, o.prefix, o.limit); err != nil {
-			return err
+			return st, err
 		}
 	} else {
-		stakes, payments := plan(w, o, host, "are")
 		if len(stakes) > 0 {
 			got, err := c.AccountAssets(ctx, stakes)
 			if err != nil {
-				return err
+				return st, err
 			}
 			hs = append(hs, got...)
 		}
 		if len(payments) > 0 {
 			got, err := c.AddressAssets(ctx, payments)
 			if err != nil {
-				return err
+				return st, err
 			}
 			hs = append(hs, got...)
 		}
@@ -282,7 +288,7 @@ func scan(ctx context.Context, c *koios.Client, o options, outs outputs) error {
 		}
 	})
 	if err != nil {
-		return err
+		return st, err
 	}
 	byKey := make(map[string]*koios.AssetInfo, len(infos))
 	// minted lists, by policy and transaction, the names of the assets Koios
@@ -332,27 +338,27 @@ func scan(ctx context.Context, c *koios.Client, o options, outs outputs) error {
 		if outs.jsonl != nil {
 			b, err := json.Marshal(a.rec)
 			if err != nil {
-				return err
+				return st, err
 			}
 			if _, err := outs.jsonl.Write(append(escapeControls(b), '\n')); err != nil {
-				return err
+				return st, err
 			}
 		}
 		outs.raw.add(a)
 		st.add(a)
 	}
 	if outs.raw != nil && outs.raw.err != nil {
-		return outs.raw.err
+		return st, outs.raw.err
 	}
 	st.requests, st.largestBody = c.Requests(), c.LargestBody()
 	fmt.Fprintln(w)
 	st.write(w)
 	if outs.summary != "" {
 		if err := writeFile(outs.summary, st.write); err != nil {
-			return err
+			return st, err
 		}
 	}
-	return ctx.Err()
+	return st, ctx.Err()
 }
 
 // hostName names the Koios service at base for the user.
@@ -382,11 +388,25 @@ func plan(w io.Writer, o options, host, verb string) (stakes, payments []string)
 		fmt.Fprintln(w, "A Koios token is in use. Koios links each token to its owner's wallet account, so Koios can tie these addresses to that account. Running without the token avoids that.")
 	}
 	fmt.Fprintf(w, "These addresses %s sent to %s, a public service, which will see them together with this computer's IP address:\n", verb, host)
+	stakes, payments, sent, notes := route(o)
+	for _, s := range sent {
+		fmt.Fprintf(w, "  %s\n", s)
+	}
+	for _, n := range notes {
+		fmt.Fprintln(w, n)
+	}
+	return stakes, payments
+}
+
+// route sorts the addresses into stake addresses and payment addresses to
+// send, and says in sent which addresses go out, in order, and in notes what
+// the user should be told about the choice. The command and the wizard both
+// use it, so both send the same addresses.
+func route(o options) (stakes, payments, sent, notes []string) {
 	given := map[string]bool{}
 	for _, a := range o.addresses {
 		given[a.text] = true
 	}
-	var notes []string
 	for _, a := range o.addresses {
 		send := a.text
 		switch {
@@ -412,12 +432,9 @@ func plan(w io.Writer, o options, host, verb string) (stakes, payments []string)
 				notes = append(notes, fmt.Sprintf("Note: %s has no stake part, so it does not name a wallet; only the tokens at that one address are read.", short(a.text)))
 			}
 		}
-		fmt.Fprintf(w, "  %s\n", send)
+		sent = append(sent, send)
 	}
-	for _, n := range notes {
-		fmt.Fprintln(w, n)
-	}
-	return stakes, payments
+	return stakes, payments, sent, notes
 }
 
 // writeFile writes a file beside path and renames it into place, so an
