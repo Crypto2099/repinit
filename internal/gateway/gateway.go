@@ -466,13 +466,52 @@ func (g *Client) fetch(ctx context.Context, c cid.Cid, s *carfile.Store, answere
 		return fmt.Errorf("%w (Content-Type %q)", ErrNotCAR, ct)
 	}
 	idle.Touch()
-	if err := carfile.ReadCAR(idle.Reader(resp.Body), s, c); err != nil {
+	body := &markedReader{r: idle.Reader(resp.Body)}
+	before := s.Len()
+	if err := carfile.ReadCAR(body, s, c); err != nil {
 		if idle.Fired() {
 			return fmt.Errorf("transfer stalled for %s", g.Idle)
+		}
+		if body.cut(err) {
+			return fmt.Errorf("%w after %d blocks: %w", ErrCutOff, s.Len()-before, err)
 		}
 		return err
 	}
 	return nil
+}
+
+// ErrCutOff is matched by the error Fetch returns when the gateway's answer
+// began as a CAR and the transfer then broke off: the connection was reset
+// or closed, or the answer ended in the middle of a block. The blocks that
+// arrived before it are in the store and verified. It is never matched by an
+// error from writing the store (a full disk comes back as it is), by a
+// stall, or by an answer that is not a valid CAR or has a bad block.
+var ErrCutOff = errors.New("the gateway cut the transfer off")
+
+// markedReader passes reads through and remembers the error the body
+// itself gave, so that an error from the reader is told apart from one that
+// came from what was done with the bytes.
+type markedReader struct {
+	r   io.Reader
+	err error // the first read error other than a clean end
+}
+
+func (m *markedReader) Read(p []byte) (int, error) {
+	n, err := m.r.Read(p)
+	if err != nil && err != io.EOF && m.err == nil {
+		m.err = err
+	}
+	return n, err
+}
+
+// cut reports whether err, which ReadCAR returned, is the transfer being cut
+// off: it carries the error the body gave, or it is an answer that ended in
+// the middle of a section.
+func (m *markedReader) cut(err error) bool {
+	if m.err != nil && errors.Is(err, m.err) {
+		return true
+	}
+	return errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 // block makes one raw block request. It calls answered once the gateway
