@@ -12,10 +12,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ipfs/go-cid"
@@ -526,8 +528,15 @@ func (g *Client) block(ctx context.Context, c cid.Cid, idle time.Duration, answe
 	if idle <= 0 {
 		idle = g.Idle
 	}
+	parent := ctx
 	ctx, it := netutil.WithIdleTimeout(ctx, idle)
 	defer it.Stop()
+	// Whether the request reached the gateway: an error before that is
+	// the gateway being out of reach, not an answer about the block.
+	var wrote atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteRequest: func(httptrace.WroteRequestInfo) { wrote.Store(true) },
+	})
 
 	u := g.Base + "/ipfs/" + c.String() + "?format=raw"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
@@ -538,6 +547,12 @@ func (g *Client) block(ctx context.Context, c cid.Cid, idle time.Duration, answe
 	req.Header.Set("User-Agent", "repinit")
 	resp, err := g.HTTP.Do(req)
 	if err != nil {
+		if parent.Err() != nil {
+			return nil, err
+		}
+		if !wrote.Load() {
+			return nil, &unreachableError{err: err}
+		}
 		if it.Fired() {
 			return nil, fmt.Errorf("no answer within %s", idle)
 		}
@@ -627,12 +642,27 @@ type httpError struct {
 
 func (e *httpError) Error() string { return e.msg }
 
+// unreachableError is a request that failed before it reached the gateway:
+// no address, no connection, no completed TLS handshake.
+type unreachableError struct{ err error }
+
+func (e *unreachableError) Error() string {
+	return "the gateway could not be reached: " + e.err.Error()
+}
+func (e *unreachableError) Unwrap() error { return e.err }
+
 // IsUnavailable reports whether err says the gateway could not be asked or
 // had no working answer, which says nothing about the content: no
-// connection, or a server error other than 504 (a gateway that timed out
-// looking for content is the answer "not found in time"). A request that
-// ran out of time or was cancelled is not unavailability.
+// connection (including a DNS, dial or TLS handshake that timed out, or an
+// idle timeout before the request was written), or a server error other
+// than 504 (a gateway that timed out looking for content is the answer "not
+// found in time"). A request that was sent and then ran out of time, or was
+// cancelled, is not unavailability.
 func IsUnavailable(err error) bool {
+	var ue0 *unreachableError
+	if errors.As(err, &ue0) {
+		return true
+	}
 	var he *httpError
 	if errors.As(err, &he) {
 		return he.code >= 500 && he.code != http.StatusGatewayTimeout
