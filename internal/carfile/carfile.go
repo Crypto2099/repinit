@@ -84,6 +84,7 @@ type span struct {
 type Store struct {
 	f     *os.File
 	temp  bool
+	keep  bool // Close leaves the file in place
 	end   int64
 	limit int64
 	index map[string]span
@@ -106,7 +107,7 @@ func NewSpool(dir string) (*Store, error) {
 func (s *Store) Close() error {
 	name := s.f.Name()
 	err := s.f.Close()
-	if s.temp {
+	if s.temp && !s.keep {
 		if rerr := os.Remove(name); rerr != nil && err == nil {
 			err = rerr
 		}
