@@ -20,13 +20,18 @@ type blockGateway struct {
 	URL    string
 	status atomic.Int64
 	n      atomic.Int64
+	// failFirst answers the first requests with 502, then serves.
+	failFirst int64
 }
 
 func newBlockGateway(t *testing.T, dag *testutil.MemDAG, status int) *blockGateway {
 	g := &blockGateway{}
 	g.status.Store(int64(status))
 	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		g.n.Add(1)
+		if g.n.Add(1) <= g.failFirst {
+			http.Error(rw, "no", 502)
+			return
+		}
 		if st := int(g.status.Load()); st != 200 {
 			if st == 429 {
 				rw.Header().Set("Retry-After", "3600")
@@ -94,129 +99,168 @@ func checkRecs(t *testing.T, dir string) map[string]*checkRec {
 	return recs
 }
 
-// The second gateway refuses everything. Once the first has given a block,
-// it is asked about nothing nobody announces, and no target ends not
-// answered.
-func TestAGatewayThatHasGivenNothingIsNotAskedAboutWhatNobodyAnnounces(t *testing.T) {
-	noPace(t)
-	dag := testutil.NewMemDAG()
-	announced := someCIDs(t, dag, 100, 10, true)
-	nobody := someCIDs(t, dag, 200, 30, false)
-	ann := map[string]bool{}
-	for _, c := range announced {
-		ann[cid.NewCidV1(c.Type(), c.Hash()).String()] = true
+// annSet is the router's answer for the CIDs given.
+func annSet(cs ...cid.Cid) map[string]bool {
+	m := map[string]bool{}
+	for _, c := range cs {
+		m[cid.NewCidV1(c.Type(), c.Hash()).String()] = true
 	}
-	g1 := newBlockGateway(t, dag, 200)
-	g2 := newBlockGateway(t, dag, 429)
-	in := targetsOf(t, append(append([]cid.Cid{}, announced...), nobody...))
-	dir := filepath.Join(t.TempDir(), "work")
-	if out, code := runBk(t, dir, "-in", in, "-gateways", g1.URL+","+g2.URL, "-router", routerFor(t, ann), "-check-workers", "1", "-check-only"); code != 0 {
+	return m
+}
+
+func all(cs ...[]cid.Cid) []cid.Cid {
+	var out []cid.Cid
+	for _, c := range cs {
+		out = append(out, c...)
+	}
+	return out
+}
+
+func runCheck(t *testing.T, dir string, targets []cid.Cid, gws []string, ann map[string]bool) {
+	t.Helper()
+	if out, code := runBk(t, dir, "-in", targetsOf(t, targets), "-gateways", strings.Join(gws, ","), "-router", routerFor(t, ann), "-check-workers", "1", "-check-only"); code != 0 {
 		t.Fatal(out)
 	}
-	if n := g2.n.Load(); n != 0 {
-		t.Errorf("the second gateway was asked %d times", n)
-	}
-	recs := checkRecs(t, dir)
-	for _, c := range nobody {
+}
+
+func wantNotFound(t *testing.T, recs map[string]*checkRec, cs []cid.Cid) {
+	t.Helper()
+	for _, c := range cs {
 		if r := recs[canonical(c)]; r == nil || r.Found || r.Limited {
-			t.Fatalf("%s: %+v", c, r)
-		}
-	}
-	for _, c := range announced {
-		if r := recs[canonical(c)]; r == nil || !r.Found || r.Gateway != g1.URL {
-			t.Fatalf("%s: %+v", c, r)
+			t.Errorf("%s: %+v", c, r)
 		}
 	}
 }
 
-// The history of an earlier run ranks the gateways: a re-run of leftovers
-// asks the gateway that found things first and alone, though the other is
-// first in the list and would refuse.
-func TestAnEarlierRunsHistoryRanksTheGateways(t *testing.T) {
+func wantFoundBy(t *testing.T, recs map[string]*checkRec, cs []cid.Cid, gw string) {
+	t.Helper()
+	for _, c := range cs {
+		if r := recs[canonical(c)]; r == nil || !r.Found || (gw != "" && r.Gateway != gw) {
+			t.Errorf("%s: %+v", c, r)
+		}
+	}
+}
+
+// A gateway whose every miss was also missed by the other, ten times, with
+// nobody out-finding it, is asked alone about what nobody announces; before
+// that the other is asked too.
+func TestAGatewayThatFindsNothingTheOtherMissesIsGivenUp(t *testing.T) {
 	noPace(t)
 	dag := testutil.NewMemDAG()
-	found := someCIDs(t, dag, 300, 5, true)
+	announced := someCIDs(t, dag, 100, 3, true)
+	nobody := someCIDs(t, dag, 200, 30, false)
+	g1 := newBlockGateway(t, dag, 200)
+	g2 := newBlockGateway(t, dag, 404)
+	dir := filepath.Join(t.TempDir(), "work")
+	runCheck(t, dir, all(announced, nobody), []string{g1.URL, g2.URL}, annSet(announced...))
+	if n := g2.n.Load(); n != minBothMissed {
+		t.Errorf("the second gateway was asked %d times, want %d", n, minBothMissed)
+	}
+	recs := checkRecs(t, dir)
+	wantNotFound(t, recs, nobody)
+	wantFoundBy(t, recs, announced, g1.URL)
+}
+
+// The same, from an earlier run's records: the gateway that refuses is
+// first in the list and is not asked.
+func TestAnEarlierRunsHistoryGivesAGatewayUp(t *testing.T) {
+	noPace(t)
+	dag := testutil.NewMemDAG()
+	found := someCIDs(t, dag, 300, 3, true)
+	earlier := someCIDs(t, dag, 350, 12, false)
 	dir := filepath.Join(t.TempDir(), "work")
 	g1 := newBlockGateway(t, dag, 200)
-	if out, code := runBk(t, dir, "-in", targetsOf(t, found), "-gateways", g1.URL, "-router", "none", "-check-only"); code != 0 {
-		t.Fatal(out)
-	}
-	g2 := newBlockGateway(t, dag, 429)
+	g2 := newBlockGateway(t, dag, 404)
+	runCheck(t, dir, all(found, earlier), []string{g1.URL, g2.URL}, nil)
+	g2.status.Store(429)
+	g2.n.Store(0)
 	left := someCIDs(t, dag, 400, 10, false)
-	if out, code := runBk(t, dir, "-in", targetsOf(t, left), "-gateways", g2.URL+","+g1.URL, "-router", routerFor(t, nil), "-check-workers", "1", "-check-only"); code != 0 {
-		t.Fatal(out)
-	}
+	runCheck(t, dir, left, []string{g2.URL, g1.URL}, nil)
 	if n := g2.n.Load(); n != 0 {
 		t.Errorf("the refusing gateway was asked %d times", n)
 	}
-	recs := checkRecs(t, dir)
-	for _, c := range left {
-		if r := recs[canonical(c)]; r == nil || r.Found || r.Limited {
-			t.Fatalf("%s: %+v", c, r)
-		}
-	}
+	wantNotFound(t, checkRecs(t, dir), left)
 }
 
-// The first gateway is down and the second serves: the first is asked
-// about one target and no more, and what nobody announces goes to the
-// second once it has given a block.
-func TestADeadFirstGatewayIsLeftAlone(t *testing.T) {
+// In a fresh folder the first target that only the second gateway finds
+// must not make it the only gateway asked: what only the first has is
+// found.
+func TestOneEarlyMissDoesNotMakeTheOtherGatewayTheOnlyOne(t *testing.T) {
+	noPace(t)
+	dagA, dagB := testutil.NewMemDAG(), testutil.NewMemDAG()
+	onlyB := someCIDs(t, dagB, 500, 1, true)
+	onlyA := someCIDs(t, dagA, 600, 5, true)
+	g1 := newBlockGateway(t, dagA, 200)
+	g2 := newBlockGateway(t, dagB, 200)
+	dir := filepath.Join(t.TempDir(), "work")
+	runCheck(t, dir, all(onlyB, onlyA), []string{g1.URL, g2.URL}, annSet(onlyB...))
+	recs := checkRecs(t, dir)
+	wantFoundBy(t, recs, onlyB, g2.URL)
+	wantFoundBy(t, recs, onlyA, g1.URL)
+}
+
+// One failure of the leader must not leave the files only it holds as not
+// found: it stays in the list, last, and is asked once the others miss.
+func TestOneFailureOfTheLeaderLeavesItsFilesFound(t *testing.T) {
+	noPace(t)
+	dagA, dagB := testutil.NewMemDAG(), testutil.NewMemDAG()
+	earlier := someCIDs(t, dagA, 700, 3, true)
+	dir := filepath.Join(t.TempDir(), "work")
+	g1 := newBlockGateway(t, dagA, 200)
+	runCheck(t, dir, earlier, []string{g1.URL}, nil)
+	g1.n.Store(0)
+	g1.failFirst = 1
+	onlyB := someCIDs(t, dagB, 710, 2, true)
+	onlyA := someCIDs(t, dagA, 720, 5, true)
+	g2 := newBlockGateway(t, dagB, 200)
+	runCheck(t, dir, all(onlyB, onlyA), []string{g1.URL, g2.URL}, annSet(onlyB...))
+	recs := checkRecs(t, dir)
+	wantFoundBy(t, recs, onlyB, g2.URL)
+	wantFoundBy(t, recs, onlyA, g1.URL)
+}
+
+// A gateway that is down is asked after the others for every target, so a
+// target the others miss is not answered, never not found, and a target
+// they have is found without asking it.
+func TestADeadGatewayMakesWhatTheOthersMissNotAnswered(t *testing.T) {
 	noPace(t)
 	dag := testutil.NewMemDAG()
 	have := someCIDs(t, dag, 500, 1, true)
 	nobody := someCIDs(t, dag, 600, 10, false)
 	g1 := newBlockGateway(t, dag, 503)
 	g2 := newBlockGateway(t, dag, 200)
-	ann := map[string]bool{cid.NewCidV1(have[0].Type(), have[0].Hash()).String(): true}
 	dir := filepath.Join(t.TempDir(), "work")
-	in := targetsOf(t, append(append([]cid.Cid{}, have...), nobody...))
-	if out, code := runBk(t, dir, "-in", in, "-gateways", g1.URL+","+g2.URL, "-router", routerFor(t, ann), "-check-workers", "1", "-check-only"); code != 0 {
-		t.Fatal(out)
-	}
-	if n := g1.n.Load(); n != 1 {
-		t.Errorf("the dead gateway was asked %d times, want 1", n)
+	runCheck(t, dir, all(have, nobody), []string{g1.URL, g2.URL}, annSet(have...))
+	if n := g1.n.Load(); n != 11 {
+		t.Errorf("the dead gateway was asked %d times, want 11", n)
 	}
 	recs := checkRecs(t, dir)
-	if r := recs[canonical(have[0])]; r == nil || !r.Found || r.Gateway != g2.URL {
-		t.Fatalf("%+v", r)
-	}
+	wantFoundBy(t, recs, have, g2.URL)
 	for _, c := range nobody {
-		if r := recs[canonical(c)]; r == nil || r.Found || r.Limited {
-			t.Fatalf("%s: %+v", c, r)
+		if r := recs[canonical(c)]; r == nil || r.Found || !r.Limited {
+			t.Errorf("%s: %+v", c, r)
 		}
 	}
 }
 
-// A gateway that ranks first on an earlier run's history and then fails in
-// this run is not asked alone again: the second gateway gets what is left.
-func TestAGatewayThatFailsInThisRunIsDemoted(t *testing.T) {
+// A gateway that refuses past its patience is demoted like one that is
+// down: asked after the others, so a target they have never reaches it.
+func TestAGatewayThatRefusesIsDemoted(t *testing.T) {
 	noPace(t)
 	dag := testutil.NewMemDAG()
 	earlier := someCIDs(t, dag, 700, 3, true)
 	dir := filepath.Join(t.TempDir(), "work")
 	g1 := newBlockGateway(t, dag, 200)
-	if out, code := runBk(t, dir, "-in", targetsOf(t, earlier), "-gateways", g1.URL, "-router", "none", "-check-only"); code != 0 {
-		t.Fatal(out)
-	}
-	g1.status.Store(503)
+	runCheck(t, dir, earlier, []string{g1.URL}, nil)
+	g1.status.Store(429)
 	g1.n.Store(0)
 	g2 := newBlockGateway(t, dag, 200)
 	more := someCIDs(t, dag, 800, 6, true)
-	if out, code := runBk(t, dir, "-in", targetsOf(t, more), "-gateways", g1.URL+","+g2.URL, "-router", routerFor(t, nil), "-check-workers", "1", "-check-only"); code != 0 {
-		t.Fatal(out)
-	}
+	runCheck(t, dir, more, []string{g1.URL, g2.URL}, nil)
 	if n := g1.n.Load(); n != 1 {
-		t.Errorf("the failing gateway was asked %d times, want 1", n)
+		t.Errorf("the refusing gateway was asked %d times, want 1", n)
 	}
-	recs := checkRecs(t, dir)
-	if r := recs[canonical(more[0])]; r == nil || r.Found || !r.Limited {
-		t.Errorf("the target the failing gateway was asked about alone: %+v", r)
-	}
-	for _, c := range more[1:] {
-		if r := recs[canonical(c)]; r == nil || !r.Found || r.Gateway != g2.URL {
-			t.Errorf("%s: %+v", c, r)
-		}
-	}
+	wantFoundBy(t, checkRecs(t, dir), more, g2.URL)
 }
 
 // A connection error or a server error is not an answer about the block:
@@ -245,4 +289,50 @@ func TestUnavailableIsNotAnswered(t *testing.T) {
 			t.Errorf("%s: %+v", name, r)
 		}
 	}
+}
+
+// leaderHistory runs a check in which both gateways were asked about
+// twelve targets nobody has, and the first found three the second missed: it
+// then leads. The second serves dagB.
+func leaderHistory(t *testing.T) (dagA, dagB *testutil.MemDAG, dir string, g1, g2 *blockGateway) {
+	dagA, dagB = testutil.NewMemDAG(), testutil.NewMemDAG()
+	dir = filepath.Join(t.TempDir(), "work")
+	g1 = newBlockGateway(t, dagA, 200)
+	g2 = newBlockGateway(t, dagB, 200)
+	runCheck(t, dir, all(someCIDs(t, dagA, 1000, 3, true), someCIDs(t, testutil.NewMemDAG(), 1100, 12, false)), []string{g2.URL, g1.URL}, nil)
+	g1.n.Store(0)
+	g2.n.Store(0)
+	return
+}
+
+// A leader that fails once is asked alone again after it next gives a
+// block, and not before: the second gateway is asked about the target it
+// fails on and the one only it has, and about none of the ten nobody has.
+func TestALeaderThatRecoversLeadsAgain(t *testing.T) {
+	noPace(t)
+	dagA, dagB, dir, g1, g2 := leaderHistory(t)
+	g1.failFirst = 1
+	first := someCIDs(t, dagB, 1200, 1, true)
+	onlyLeader := someCIDs(t, dagA, 1300, 1, true)
+	nobody := someCIDs(t, testutil.NewMemDAG(), 1400, 10, false)
+	runCheck(t, dir, all(first, onlyLeader, nobody), []string{g1.URL, g2.URL}, annSet(first...))
+	recs := checkRecs(t, dir)
+	wantFoundBy(t, recs, first, g2.URL)
+	wantFoundBy(t, recs, onlyLeader, g1.URL)
+	wantNotFound(t, recs, nobody)
+	if n := g2.n.Load(); n != 2 {
+		t.Errorf("the second gateway was asked %d times, want 2", n)
+	}
+}
+
+// A leader that refuses is not asked alone about what nobody announces:
+// the other gateway is asked, and has the files.
+func TestALeaderThatRefusesIsNotAskedAlone(t *testing.T) {
+	noPace(t)
+	_, dagB, dir, g1, g2 := leaderHistory(t)
+	g1.status.Store(429)
+	first := someCIDs(t, dagB, 1500, 1, true)
+	held := someCIDs(t, dagB, 1600, 5, true)
+	runCheck(t, dir, all(first, held), []string{g1.URL, g2.URL}, annSet(first...))
+	wantFoundBy(t, checkRecs(t, dir), all(first, held), g2.URL)
 }

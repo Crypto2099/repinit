@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/ipfs/go-cid"
 
@@ -32,7 +33,7 @@ type CheckEvent struct {
 	Done, Total int
 	Root, Path  string
 	Found       bool
-	// Limited says a gateway refused for coming too soon or could not be reached.
+	// Limited says a gateway refused for coming too soon, could not be reached, or had a server error.
 	Limited   bool
 	PathError string
 	Kind      string
@@ -311,6 +312,7 @@ func (s *Session) setup() {
 		clients[i] = gateway.New(g)
 		if testPace != nil {
 			clients[i].Pace, clients[i].Backoff = *testPace, *testPace
+			clients[i].Patience = 2 * time.Second
 		}
 	}
 	var rc *routing.Client
