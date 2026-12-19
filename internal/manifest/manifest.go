@@ -25,7 +25,12 @@ const CARDir = "cars"
 
 // currentVersion 2 added the restore records. A version 1 program would
 // drop them when it saved, so it must refuse a version 2 file.
-const currentVersion = 2
+//
+// Version 3 added the Pinata destination and the not_sent restore status
+// with its reason. A version 2 program would describe a Pinata destination
+// as an IPFS node in its report and would not know the new status, so it
+// must refuse a version 3 file.
+const currentVersion = 3
 
 // Manifest is the whole record. Its methods are safe for concurrent use;
 // read or change pins only inside Update or View.
@@ -70,13 +75,20 @@ type Pin struct {
 const (
 	KindKubo     = "kubo"
 	KindFilebase = "filebase"
+	KindPinata   = "pinata"
 )
+
+// Hosted reports whether a destination kind is a pinning service, which
+// keeps files online whether or not the user's computer is on.
+func Hosted(kind string) bool {
+	return kind == KindFilebase || kind == KindPinata
+}
 
 // Destination is somewhere the backups are pinned. It holds no credentials.
 type Destination struct {
 	// ID is stable across runs: for a Kubo node, "kubo:" and its peer ID,
 	// so the same node reached at a new address is still the same place;
-	// for Filebase, "filebase".
+	// for Filebase, "filebase"; for Pinata, "pinata".
 	ID   string `json:"id"`
 	Kind string `json:"kind"`
 	// Address is where it was last reached, such as a node's API URL.
@@ -89,13 +101,47 @@ type Destination struct {
 const (
 	RestoreOK     = "ok"
 	RestoreFailed = "failed"
+	// RestoreNotSent means nothing was sent: the destination cannot take
+	// the CID by any route this version offers, or the user chose to keep
+	// it out. It is not a failure. Reason says which, and Error says it in
+	// plain words. A later run looks at the CID again.
+	RestoreNotSent = "not_sent"
 )
+
+// Reasons a CID was not sent to a destination.
+const (
+	// NotSentNotFile is a folder, or anything else that is not one UnixFS
+	// file.
+	NotSentNotFile = "not_a_file"
+	// NotSentNoProfile is a file none of the destination's upload settings
+	// reproduces under its original CID.
+	NotSentNoProfile = "no_profile"
+	// NotSentLarge is a file over 100 MB.
+	NotSentLarge = "over_100mb"
+	// NotSentNoRoom is a file the account's plan has no room left for.
+	NotSentNoRoom = "no_room"
+	// NotSentUserChoice is a file the user chose to keep out.
+	NotSentUserChoice = "user_choice"
+	// NotSentProfileStopped is a file that needs an upload setting which,
+	// earlier in the same run, gave another file a different CID than its
+	// original, so the run sent no more files with that setting.
+	NotSentProfileStopped = "profile_stopped"
+)
+
+// ReasonLost marks a failed restore written when a destination no longer
+// confirmed a pin an earlier run made there. A later run pins such CIDs
+// again after the ones never tried, and before those whose own attempt
+// failed.
+const ReasonLost = "lost"
 
 // Restore is the outcome of pinning one CID at one destination. Status is
 // ok only once the destination reported the pin and the content was read
 // back from it and verified.
 type Restore struct {
-	Status     string    `json:"status"`
+	Status string `json:"status"`
+	// Reason is one of the NotSent codes, for status not_sent, or
+	// ReasonLost, for status failed.
+	Reason     string    `json:"reason,omitempty"`
 	Error      string    `json:"error,omitempty"`
 	Blocks     int       `json:"blocks,omitempty"`
 	VerifiedAt time.Time `json:"verified_at,omitzero"`

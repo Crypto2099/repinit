@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,6 +33,9 @@ type Destination interface {
 	// Address is where the destination is reached now; it holds no secret.
 	Address() string
 	// Put sends the verified CAR at carPath and has the destination pin c.
+	// A destination that cannot take c by any route it offers sends
+	// nothing and returns a NotSentError, which is recorded as not sent,
+	// not as a failure.
 	Put(ctx context.Context, c cid.Cid, carPath string) error
 	// Check confirms c is pinned, reads it back, verifies every block and
 	// proves the DAG complete. limit, if not zero, caps the bytes accepted.
@@ -65,6 +69,10 @@ type Config struct {
 	// SkipConfirm leaves CIDs recorded as pinned there alone, for a run
 	// that follows a ConfirmOnly run.
 	SkipConfirm bool
+	// Leave holds, by CID, files not to send there, each with the reason
+	// recorded for it. Nothing is sent for them. One already recorded as
+	// pinned there is only asked about, even with Recheck.
+	Leave map[string]*NotSentError
 	// OnEvent, if set, is called for progress. Calls are serialized.
 	OnEvent func(Event)
 }
@@ -75,6 +83,9 @@ type EventKind int
 const (
 	EvPinned EventKind = iota
 	EvFailed
+	// EvNotSent is a CID nothing was sent for; Err says why. It is not a
+	// failure.
+	EvNotSent
 )
 
 // Event reports progress of the pinning pass.
@@ -100,7 +111,10 @@ type Result struct {
 	Unconfirmed int
 	Pinned      int // pinned and checked by this run
 	Failed      int
-	Remaining   int // not finished because the run stopped
+	// NotSent were not sent, because the destination cannot take them by
+	// any route it offers or the user chose to keep them out.
+	NotSent   int
+	Remaining int // not finished because the run stopped
 	// Stopped is set when the run ended early: the destination could not
 	// be used at all, the disk filled, progress could not be saved, or the
 	// user interrupted.
@@ -120,11 +134,105 @@ const TmpDir = "tmp"
 type job struct {
 	cid, car string
 	limit    int64
+	state    string
+	bytes    int64
 }
 
-// Run pins every CID in m that has a verified backup at cfg.Dest, pinned
-// pins first. CIDs an earlier run pinned there are only asked about, and
-// pinned again if the destination has lost them.
+// StopAfterError is a failure that is recorded against its CID and also
+// ends the run. A destination returns it for the last of several failures
+// in a row that may each have been about one CID, when so many in a row
+// suggest they are not. Note says, for the user, why the run stopped.
+type StopAfterError struct {
+	Err  error
+	Note string
+}
+
+func (e *StopAfterError) Error() string { return e.Err.Error() }
+func (e *StopAfterError) Unwrap() error { return e.Err }
+
+// workOrder splits the CIDs in m with a verified backup into those to ask
+// about (recorded as pinned there, and not to be pinned again) and those
+// to pin, in the order they are pinned:
+//
+//  1. CIDs never tried there, or not sent there, those Blockfrost lists as
+//     pinned first. With Recheck, CIDs recorded as pinned are among them.
+//  2. Pins an earlier run made that the destination no longer confirmed,
+//     pinned ones first.
+//  3. CIDs whose last attempt failed, the oldest attempt first.
+//
+// Failed CIDs go last so that a few that fail on every run cannot keep the
+// rest from being pinned, and the oldest go first so that every one of
+// them is tried again in turn. fresh is how many of todo are in the first
+// group, and total counts the CIDs with a backup.
+func workOrder(m *manifest.Manifest, id string, cfg Config) (confirm, todo []job, fresh, total int) {
+	type failedJob struct {
+		job
+		at time.Time
+	}
+	var first, firstOther, lost, lostOther []job
+	var failed []failedJob
+	m.View(func(m *manifest.Manifest) {
+		for _, p := range m.Pins {
+			if p.Backup == nil || p.Backup.Status != manifest.BackupOK {
+				continue
+			}
+			total++
+			j := job{cid: p.CID, car: m.AbsPath(p.Backup.CAR), limit: limitFor(p.Backup.Bytes), state: p.State, bytes: p.Backup.Bytes}
+			r := p.Restores[id]
+			pinnedFirst := p.State == "pinned"
+			switch {
+			case r != nil && r.Status == manifest.RestoreOK && (!cfg.Recheck || cfg.Leave[p.CID] != nil):
+				if !cfg.SkipConfirm {
+					confirm = append(confirm, j)
+				}
+			case r != nil && r.Status == manifest.RestoreFailed && r.Reason == manifest.ReasonLost:
+				if pinnedFirst {
+					lost = append(lost, j)
+				} else {
+					lostOther = append(lostOther, j)
+				}
+			case r != nil && r.Status == manifest.RestoreFailed:
+				failed = append(failed, failedJob{j, r.UpdatedAt})
+			case pinnedFirst:
+				first = append(first, j)
+			default:
+				firstOther = append(firstOther, j)
+			}
+		}
+	})
+	slices.SortStableFunc(failed, func(a, b failedJob) int { return a.at.Compare(b.at) })
+	todo = slices.Concat(first, firstOther, lost, lostOther)
+	for _, f := range failed {
+		todo = append(todo, f.job)
+	}
+	return confirm, todo, len(first) + len(firstOther), total
+}
+
+// PendingPin is a CID a run would pin.
+type PendingPin struct {
+	CID, CAR string
+	// State is Blockfrost's state for the pin.
+	State string
+	// Bytes is the size of the verified backup's blocks.
+	Bytes int64
+}
+
+// Pending lists the CIDs a run with cfg would pin at the destination with
+// the given ID, in the order it would pin them, without asking the
+// destination anything. CIDs an earlier run pinned there that the run
+// would ask about are not listed.
+func Pending(m *manifest.Manifest, destID string, cfg Config) []PendingPin {
+	_, todo, _, _ := workOrder(m, destID, cfg)
+	out := make([]PendingPin, 0, len(todo))
+	for _, j := range todo {
+		out = append(out, PendingPin{CID: j.cid, CAR: j.car, State: j.state, Bytes: j.bytes})
+	}
+	return out
+}
+
+// Run pins every CID in m that has a verified backup at cfg.Dest, in the
+// order workOrder gives. CIDs an earlier run pinned there are only asked
+// about, and pinned again if the destination has lost them.
 func Run(ctx context.Context, m *manifest.Manifest, cfg Config) (Result, error) {
 	var res Result
 	if cfg.Concurrency < 1 {
@@ -143,27 +251,8 @@ func Run(ctx context.Context, m *manifest.Manifest, cfg Config) (Result, error) 
 		return res, fmt.Errorf("%w: %v", ErrSave, err)
 	}
 
-	var pinned, other, confirm []job
-	m.View(func(m *manifest.Manifest) {
-		for _, p := range m.Pins {
-			if p.Backup == nil || p.Backup.Status != manifest.BackupOK {
-				continue
-			}
-			res.Total++
-			j := job{cid: p.CID, car: m.AbsPath(p.Backup.CAR), limit: limitFor(p.Backup.Bytes)}
-			if r := p.Restores[id]; r != nil && r.Status == manifest.RestoreOK && !cfg.Recheck {
-				if !cfg.SkipConfirm {
-					confirm = append(confirm, j)
-				}
-				continue
-			}
-			if p.State == "pinned" {
-				pinned = append(pinned, j)
-			} else {
-				other = append(other, j)
-			}
-		}
-	})
+	confirm, queued, fresh, total := workOrder(m, id, cfg)
+	res.Total = total
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -199,7 +288,8 @@ func Run(ctx context.Context, m *manifest.Manifest, cfg Config) (Result, error) 
 			unclear.Add(1)
 			why = "an earlier run pinned it, but this run could not confirm it: " + err.Error()
 		}
-		if !r.record(j.cid, &manifest.Restore{Status: manifest.RestoreFailed, Error: netutil.Clean(why, 500), UpdatedAt: time.Now().UTC()}, nil) {
+		if !r.record(j.cid, &manifest.Restore{Status: manifest.RestoreFailed, Reason: manifest.ReasonLost,
+			Error: netutil.Clean(why, 500), UpdatedAt: time.Now().UTC()}, nil) {
 			return
 		}
 		lostMu.Lock()
@@ -210,7 +300,9 @@ func Run(ctx context.Context, m *manifest.Manifest, cfg Config) (Result, error) 
 	res.Unconfirmed = int(unclear.Load())
 	res.Lost = len(lost) - res.Unconfirmed
 
-	todo := append(append(pinned, other...), lost...)
+	// Pins lost now go where pins lost before go: after the CIDs never
+	// tried, before those whose own attempt failed.
+	todo := slices.Concat(queued[:fresh], lost, queued[fresh:])
 	if cfg.ConfirmOnly {
 		todo = nil
 	}
@@ -225,7 +317,8 @@ func Run(ctx context.Context, m *manifest.Manifest, cfg Config) (Result, error) 
 	}
 	res.Pinned = int(r.pinned.Load())
 	res.Failed = int(r.failed.Load())
-	res.Remaining = len(todo) - res.Pinned - res.Failed
+	res.NotSent = int(r.notSent.Load())
+	res.Remaining = len(todo) - res.Pinned - res.Failed - res.NotSent
 	if res.Stopped != nil {
 		// CIDs whose confirmation never finished are not known to be pinned.
 		res.Remaining += len(confirm) - res.StillPinned - len(lost)
@@ -261,6 +354,8 @@ type runner struct {
 	pinned atomic.Int32
 	failed atomic.Int32
 	still  atomic.Int32
+
+	notSent atomic.Int32
 
 	mu      sync.Mutex
 	stopErr error
@@ -321,10 +416,25 @@ feed:
 
 // one pins and checks a single CID.
 func (r *runner) one(ctx context.Context, j job) {
-	stats, err := r.pinAndCheck(ctx, j.cid, j.car, j.limit)
-	if err != nil && r.stopping(ctx, err) {
+	var stats carfile.Stats
+	var err error
+	if ns := r.cfg.Leave[j.cid]; ns != nil {
+		err = ns
+	} else {
+		stats, err = r.pinAndCheck(ctx, j.cid, j.car, j.limit)
+	}
+	var ns *NotSentError
+	if errors.As(err, &ns) {
+		r.notSentOne(j.cid, ns)
+		return
+	}
+	var last *StopAfterError
+	if err != nil && r.stopping(ctx, err) && !errors.As(err, &last) && !aboutTheCID(err) {
 		// Nothing is recorded: the CID was not shown to fail, the run
-		// could not go on.
+		// could not go on. The failure that ends a run of failures in a
+		// row was shown, and is recorded although the run stops, and so
+		// is the destination's answer about the CID itself, which the
+		// stop cannot have caused.
 		return
 	}
 	now := time.Now().UTC()
@@ -361,6 +471,17 @@ func (r *runner) one(ctx context.Context, j job) {
 	r.emit(e)
 }
 
+// notSentOne records that nothing was sent for one CID, and why.
+func (r *runner) notSentOne(c string, ns *NotSentError) {
+	rec := &manifest.Restore{Status: manifest.RestoreNotSent, Reason: ns.Reason,
+		Error: netutil.Clean(ns.Text, 500), UpdatedAt: time.Now().UTC()}
+	if !r.record(c, rec, nil) {
+		return
+	}
+	r.notSent.Add(1)
+	r.emit(Event{Kind: EvNotSent, CID: c, Done: int(r.done.Add(1)), Total: r.total, Err: errors.New(rec.Error)})
+}
+
 // record saves one CID's outcome at the destination, and replaces its
 // backup record if backup is not nil. It stops the run and reports false
 // if the manifest cannot be saved.
@@ -387,11 +508,28 @@ func (r *runner) record(c string, rec *manifest.Restore, backup *manifest.Backup
 	return false
 }
 
+// cidAnswer is an error that carries a destination's answer about the CID
+// itself, such as a refusal of that one file.
+type cidAnswer interface{ answered() bool }
+
+// aboutTheCID reports whether err is the destination's answer about the
+// CID itself: such an answer is recorded even when the run is stopping,
+// because the stop cannot have caused it.
+func aboutTheCID(err error) bool {
+	var a cidAnswer
+	return errors.Is(err, ErrWrongCID) || (errors.As(err, &a) && a.answered())
+}
+
 // stopping reports whether err from one CID ends the run, and stops it if
 // so: an interrupt, a full disk here, an error the destination calls fatal,
 // or a destination that no longer answers at all, which a failure partway
 // through a transfer can hide.
 func (r *runner) stopping(ctx context.Context, err error) bool {
+	var last *StopAfterError
+	if errors.As(err, &last) {
+		r.stop(last)
+		return true
+	}
 	if ctx.Err() != nil {
 		return true
 	}

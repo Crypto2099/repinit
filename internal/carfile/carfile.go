@@ -163,7 +163,13 @@ func (s *Store) Get(c cid.Cid) ([]byte, error) {
 	}
 	data := make([]byte, sp.n)
 	if _, err := s.f.ReadAt(data, sp.off); err != nil {
-		return nil, err
+		// A file cut short since it was indexed ends a block early. That
+		// is never the end of the content, so it must not reach a reader
+		// as io.EOF.
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, fmt.Errorf("reading block %s: %w", c, err)
 	}
 	if err := VerifyBlock(c, data); err != nil {
 		return nil, err
@@ -261,6 +267,52 @@ func ReadCAR(r io.Reader, s *Store, root cid.Cid) error {
 		if err := s.Put(c, data); err != nil {
 			return err
 		}
+	}
+}
+
+// ReadRoot returns the block of root from the CARv1 file at path, verified,
+// reading only as far as that block. The header must name root as its only
+// root. A CAR written by WriteCAR holds the root first, so this reads the
+// header and one block, which makes it cheap enough to ask of every backup.
+func ReadRoot(path string, root cid.Cid) ([]byte, error) {
+	if isIdentity(root) {
+		return identityData(root)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	cr := &carReader{r: bufio.NewReaderSize(f, 1<<16)}
+	roots, err := cr.readHeader()
+	if err != nil {
+		return nil, err
+	}
+	if len(roots) != 1 || !roots[0].Equals(root) {
+		return nil, fmt.Errorf("%w: wanted %s, got %v", ErrWrongRoot, root, roots)
+	}
+	for {
+		c, n, err := cr.next()
+		if err == io.EOF {
+			return nil, fmt.Errorf("%s: %w", root, ErrMissingBlock)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if string(c.Hash()) != string(root.Hash()) {
+			if _, err := io.CopyN(io.Discard, cr, int64(n)); err != nil {
+				return nil, fmt.Errorf("reading block %s: %w", c, err)
+			}
+			continue
+		}
+		data := make([]byte, n)
+		if _, err := io.ReadFull(cr, data); err != nil {
+			return nil, fmt.Errorf("reading block %s: %w", c, err)
+		}
+		if err := VerifyBlock(root, data); err != nil {
+			return nil, err
+		}
+		return data, nil
 	}
 }
 

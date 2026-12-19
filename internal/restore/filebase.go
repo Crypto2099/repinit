@@ -13,6 +13,7 @@ import (
 	"github.com/crypto2099/repinit/internal/carfile"
 	"github.com/crypto2099/repinit/internal/kubo"
 	"github.com/crypto2099/repinit/internal/manifest"
+	"github.com/crypto2099/repinit/internal/pinata"
 )
 
 // FilebaseRPC is Filebase's IPFS RPC API, a subset of Kubo's.
@@ -195,15 +196,20 @@ func retry[T any](ctx context.Context, wait func(int) time.Duration, fn func() (
 	if wait == nil {
 		wait = func(attempt int) time.Duration { return time.Duration(1<<attempt) * time.Second }
 	}
+	return retryWith(ctx, retryAttempts, wait, retryable, fn)
+}
+
+// retryWith is retry with the number of attempts, the pauses and the
+// answers worth trying again given.
+func retryWith[T any](ctx context.Context, attempts int, wait func(int) time.Duration, again func(error) bool, fn func() (T, error)) (T, error) {
 	for attempt := 1; ; attempt++ {
 		v, err := fn()
-		if err == nil || !retryable(err) || attempt == retryAttempts {
+		if err == nil || !again(err) || attempt == attempts {
 			return v, err
 		}
 		pause := wait(attempt)
-		var ke *kubo.Error
-		if errors.As(err, &ke) && ke.RetryAfter > pause {
-			pause = min(ke.RetryAfter, maxRetryAfter)
+		if ra := retryAfter(err); ra > pause {
+			pause = min(ra, maxRetryAfter)
 		}
 		t := time.NewTimer(pause)
 		select {
@@ -218,9 +224,14 @@ func retry[T any](ctx context.Context, wait func(int) time.Duration, fn func() (
 // retryable reports whether a call is worth making again: the connection
 // failed, which over the internet is often brief, or the answer said to
 // slow down or that the service is briefly unavailable. Sending a CAR
-// again is safe, because Filebase accepts the same import twice.
+// again is safe, because Filebase accepts the same import twice; sending a
+// file to Pinata again is too, because Pinata answers the same bytes again
+// with the file it already holds.
 func retryable(err error) bool {
-	if errors.Is(err, kubo.ErrUnreachable) {
+	if errors.Is(err, kubo.ErrUnreachable) || errors.Is(err, pinata.ErrUnreachable) {
+		return true
+	}
+	if pinata.Busy(err) {
 		return true
 	}
 	var ke *kubo.Error
@@ -232,4 +243,18 @@ func retryable(err error) bool {
 		return true
 	}
 	return false
+}
+
+// retryAfter is how long an answer asked to wait before trying again, or
+// zero if it did not say.
+func retryAfter(err error) time.Duration {
+	var ke *kubo.Error
+	if errors.As(err, &ke) {
+		return ke.RetryAfter
+	}
+	var pe *pinata.Error
+	if errors.As(err, &pe) {
+		return pe.RetryAfter
+	}
+	return 0
 }

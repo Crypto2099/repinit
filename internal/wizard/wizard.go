@@ -38,6 +38,17 @@ type Options struct {
 	// FilebaseRetryWait, if set, replaces the pause before each retry of a
 	// Filebase call, for tests.
 	FilebaseRetryWait func(attempt int) time.Duration
+	// Pinata is "none" to skip pinning on Pinata.
+	Pinata string
+	// PinataURL, if set, is used for Pinata's API, its uploads and the
+	// gateway reads, for tests.
+	PinataURL string
+	// PinataRetryWait, if set, replaces the pauses before each retry of a
+	// Pinata call and before each new read-back, for tests.
+	PinataRetryWait func(attempt int) time.Duration
+	// PinataPace, if set, replaces the least time between two requests to
+	// Pinata, for tests.
+	PinataPace time.Duration
 	// LocalNode is where a node on this computer is looked for when Kubo
 	// is not given. Empty means Kubo's default address.
 	LocalNode string
@@ -72,13 +83,13 @@ func Run(ctx context.Context, u *UI, opt Options) error {
 	u.Say("files pinned there may no longer be downloadable. This program:")
 	u.Say("  1. lists every file you pinned with Blockfrost,")
 	u.Say("  2. saves a checked copy of each one on this computer,")
-	u.Say("  3. if you want, pins the copies with Filebase (a pinning service), on")
-	u.Say("     your own IPFS node, or with both, and")
+	u.Say("  3. if you want, pins the copies on your own IPFS node, with the pinning")
+	u.Say("     services Filebase and Pinata, or with any of these you choose, and")
 	u.Say("  4. tells you, file by file, which are safe and which are still at risk.")
 	u.Say("It only reads from Blockfrost. It never deletes or changes anything there.")
 
 	// Step 1: the working folder.
-	u.Heading("Step 1 of 6: where to keep the backup")
+	u.Heading("Step 1 of 7: where to keep the backup")
 	dir, err := chooseDir(u, opt.Dir)
 	if err != nil {
 		return err
@@ -109,7 +120,7 @@ func Run(ctx context.Context, u *UI, opt Options) error {
 	}
 
 	// Step 2: the Blockfrost project ID.
-	u.Heading("Step 2 of 6: your Blockfrost IPFS project ID")
+	u.Heading("Step 2 of 7: your Blockfrost IPFS project ID")
 	u.Say("This is the project ID of your Blockfrost IPFS project. It starts with")
 	u.Say("\"ipfs\" and is shown on your Blockfrost dashboard. What you type will not")
 	u.Say("show on screen. It is used only while this program runs and is never saved.")
@@ -162,14 +173,14 @@ func Run(ctx context.Context, u *UI, opt Options) error {
 	}
 
 	// Step 3: an optional IPFS node of the user's own.
-	u.Heading("Step 3 of 6: your own IPFS node (optional)")
+	u.Heading("Step 3 of 7: your own IPFS node (optional)")
 	kc, declined, err := chooseKubo(ctx, u, opt.Kubo, opt.localNode(), logger)
 	if err != nil {
 		return err
 	}
 
 	// Step 4: the backup.
-	u.Heading("Step 4 of 6: backing up")
+	u.Heading("Step 4 of 7: backing up")
 	sources := buildSources(opt, kc, bf)
 	switch {
 	case !needBackup:
@@ -192,24 +203,39 @@ func Run(ctx context.Context, u *UI, opt Options) error {
 		}
 	}
 
-	// Steps 5 and 6 ask questions. The report is saved before each, so a
+	// Steps 5 to 7 ask questions. The report is saved before each, so a
 	// window closed at a prompt still leaves one in the folder.
 	saveReport(m, "")
 
 	// Step 5: pinning the backups on the node.
-	u.Heading("Step 5 of 6: pinning on your IPFS node")
+	u.Heading("Step 5 of 7: pinning on your IPFS node")
 	note, stopped := pinOnNode(ctx, u, m, kc, declined, opt, logger)
 	if endsRun(stopped) {
 		return finish(u, m, note, logger)
 	}
 	saveReport(m, note)
 
+	// Files over 100 MB are listed once, before the pinning services.
+	leave := askLargeFiles(u, m, opt, logger)
+
 	// Step 6: pinning the backups on Filebase.
-	u.Heading("Step 6 of 6: pinning on Filebase (optional)")
-	if fbNote, _ := pinOnFilebase(ctx, u, m, opt, logger); fbNote != "" {
-		note = strings.TrimSpace(note + "\n\n" + fbNote)
+	u.Heading("Step 6 of 7: pinning on Filebase (optional)")
+	fbNote, stopped := pinOnFilebase(ctx, u, m, opt, leave, logger)
+	note = joinNotes(note, fbNote)
+	if endsRun(stopped) {
+		return finish(u, m, note, logger)
 	}
-	return finish(u, m, note, logger)
+	saveReport(m, note)
+
+	// Step 7: pinning the backups on Pinata.
+	u.Heading("Step 7 of 7: pinning on Pinata (optional)")
+	pnNote, _ := pinOnPinata(ctx, u, m, opt, logger)
+	return finish(u, m, joinNotes(note, pnNote), logger)
+}
+
+// joinNotes puts two notes for the report one after the other.
+func joinNotes(a, b string) string {
+	return strings.TrimSpace(a + "\n\n" + b)
 }
 
 func runBackup(ctx context.Context, u *UI, m *manifest.Manifest, opt Options, sources []backup.Source, logger *slog.Logger) (backup.Result, error) {
@@ -275,6 +301,9 @@ func finish(u *UI, m *manifest.Manifest, note string, logger *slog.Logger) error
 		if dc.Failed > 0 {
 			u.Say("Could not be pinned there: %d. They are listed in the report.", dc.Failed)
 		}
+		if dc.NotSent > 0 {
+			u.Say("Not sent there: %d. The report says why, and what you can do.", dc.NotSent)
+		}
 	}
 	if note != "" {
 		u.Blank()
@@ -308,14 +337,28 @@ func defaultDir() string {
 
 func chooseDir(u *UI, given string) (string, error) {
 	dir := given
+	if dir != "" && secretShape(dir) != notASecret && !existingHexFolder(dir) {
+		// A secret given as the folder would become a folder name, on
+		// screen, on disk and in the log.
+		refuseSecret(u, dir, "a folder", "Run the program again with the folder to use.")
+		return "", errors.New("the folder given looks like a secret, so it was not used")
+	}
 	if dir == "" {
 		def := defaultDir()
 		u.Say("The backup, a record of progress and the final report are kept in one")
 		u.Say("folder. Press Enter to use the folder shown, or type a different one.")
-		var err error
-		dir, err = u.Ask("Folder", def)
-		if err != nil {
-			return "", err
+		for tries := 0; ; tries++ {
+			var err error
+			dir, err = u.Ask("Folder", def)
+			if err != nil {
+				return "", err
+			}
+			if existingHexFolder(dir) || !refuseSecret(u, dir, "a folder", "Type the folder to keep the backup in,\nor press Enter to use the one shown.") {
+				break
+			}
+			if tries == 2 {
+				return "", errors.New("no folder was given")
+			}
 		}
 	}
 	dir = expandHome(strings.Trim(dir, `"'`))
@@ -377,6 +420,13 @@ func listPins(ctx context.Context, u *UI, m *manifest.Manifest, opt Options, log
 		}
 		// Anything else pasted here, such as a Filebase token still on the
 		// clipboard, is not sent to Blockfrost.
+		if refuseSecret(u, id, "a Blockfrost project ID", "Copy the IPFS project ID\nfrom your Blockfrost dashboard; it starts with \"ipfs\".", secretBlockfrost) {
+			if rejected++; rejected >= 3 {
+				u.Say("Check the ID on your Blockfrost dashboard and run the program again.")
+				return nil, inventory.Summary{}, errors.New("no Blockfrost IPFS project ID was entered")
+			}
+			continue
+		}
 		if !strings.HasPrefix(id, "ipfs") {
 			cardano := false
 			for _, net := range []string{"mainnet", "preprod", "preview"} {
@@ -575,11 +625,9 @@ func chooseKubo(ctx context.Context, u *UI, given, local string, logger *slog.Lo
 		}
 	}
 	for tries := 0; tries < 3; tries++ {
-		// A project ID still on the clipboard, pasted here, would otherwise
-		// be looked up as a host name and written to the log.
-		if blockfrost.LooksLikeProjectID(addr) {
-			u.Say("That looks like a Blockfrost project ID, not a node address, so it was not")
-			u.Say("used. Type the node's API address, such as 192.168.1.20:5001.")
+		// A secret still on the clipboard, pasted here, would otherwise be
+		// looked up as a host name, shown and written to the log.
+		if refuseSecret(u, addr, "a node address", "Type the node's API address,\nsuch as 192.168.1.20:5001.") {
 			if addr, err = u.Ask("Node API address", ""); err != nil {
 				return nil, false, err
 			}
@@ -599,7 +647,7 @@ func chooseKubo(ctx context.Context, u *UI, given, local string, logger *slog.Lo
 		cancel()
 		var ke *kubo.Error
 		if errors.As(err, &ke) && ke.Status == 401 {
-			pw, perr := u.Secret("This node needs an API password. Password")
+			pw, perr := nodePassword(u)
 			if perr != nil {
 				return nil, false, perr
 			}
@@ -627,6 +675,24 @@ func chooseKubo(ctx context.Context, u *UI, given, local string, logger *slog.Lo
 	}
 	u.Say("Continuing without an IPFS node.")
 	return nil, false, nil
+}
+
+// nodePassword asks for a node's API password. A pasted secret of another
+// kind is refused, so it is not sent to the node.
+func nodePassword(u *UI) (string, error) {
+	for tries := 0; tries < 3; tries++ {
+		pw, err := u.Secret("This node needs an API password. Password")
+		if err != nil {
+			return "", err
+		}
+		// A password of hex characters is one a user may well have set, so
+		// the API key and secret shapes are taken here when they stand
+		// alone.
+		if bareHexKind(pw) != notASecret || !refuseSecret(u, pw, "a node password", "Type the password set in the node's\nAPI.Authorizations.") {
+			return pw, nil
+		}
+	}
+	return "", nil
 }
 
 // detectNode reports whether a Kubo node answers at addr, with its version

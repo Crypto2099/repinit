@@ -1,7 +1,7 @@
 // Command repinit backs up the files a user pinned with Blockfrost's IPFS
 // service, as verified CAR files on their own disk, before the service
-// closes, and pins the backups on Filebase, on the user's own IPFS node, or
-// both.
+// closes, and pins the backups on Filebase, on Pinata, on the user's own
+// IPFS node, or on several of these.
 package main
 
 import (
@@ -23,6 +23,7 @@ func main() {
 		dir         = flag.String("dir", "", "backup folder (asked if not given)")
 		kuboAddr    = flag.String("kubo", "", `IPFS node API address, or "none" (looked for and asked if not given)`)
 		filebase    = flag.String("filebase", "", `"none" to skip pinning on Filebase (asked if not given)`)
+		pinataOpt   = flag.String("pinata", "", `"none" to skip pinning on Pinata (asked if not given)`)
 		gateways    = flag.String("gateways", "", `comma-separated trustless gateway URLs, or "none"`)
 		concurrency = flag.Int("concurrency", 4, "how many files to work on at once")
 		reverify    = flag.Bool("reverify", false, "re-check every existing backup and redo any that fail, and pin and check every file again where it is pinned")
@@ -40,12 +41,18 @@ func main() {
 		fmt.Fprintln(os.Stderr, `-filebase takes only "none". The Filebase token is asked for, never given as an option.`)
 		os.Exit(2)
 	}
+	if *pinataOpt != "" && !strings.EqualFold(strings.TrimSpace(*pinataOpt), "none") {
+		fmt.Fprintln(os.Stderr, `-pinata takes only "none". The Pinata key is asked for, never given as an option.`)
+		os.Exit(2)
+	}
 
 	opt := wizard.Options{
 		Dir:           *dir,
 		Kubo:          *kuboAddr,
 		Filebase:      *filebase,
 		FilebaseURL:   os.Getenv("REPINIT_FILEBASE_URL"),
+		Pinata:        *pinataOpt,
+		PinataURL:     os.Getenv("REPINIT_PINATA_URL"),
 		Concurrency:   *concurrency,
 		Reverify:      *reverify,
 		SetAsideAfter: 5,

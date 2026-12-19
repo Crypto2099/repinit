@@ -47,7 +47,7 @@ func TestWizardPinsOnFilebase(t *testing.T) {
 	in := secretID + "\ny\nnot-the-token\n" + fbToken + "\n\n"
 	out := run(t, Options{Dir: dir, Kubo: "none", BlockfrostURL: bf.URL, FilebaseURL: fb.URL()}, in)
 	for _, s := range []string{
-		"Step 6 of 6: pinning on Filebase (optional)",
+		"Step 6 of 7: pinning on Filebase (optional)",
 		filebaseConsole,
 		"Filebase did not accept that token.",
 		"Filebase said: api key does not exist",
@@ -192,7 +192,7 @@ func TestWizardInterruptInStepFiveEndsTheRun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run: %v\n%s", err, out.String())
 	}
-	if strings.Contains(out.String(), "Step 6 of 6") || !strings.Contains(out.String(), "The run was interrupted") {
+	if strings.Contains(out.String(), "Step 6 of 7") || !strings.Contains(out.String(), "The run was interrupted") {
 		t.Errorf("output:\n%s", out.String())
 	}
 	fb.Mu.Lock()

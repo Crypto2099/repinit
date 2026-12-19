@@ -167,6 +167,76 @@ func try(ctx context.Context, path string, target cid.Cid, p Profile, tmpDir str
 	return s, true, nil
 }
 
+// Root re-chunks the bytes r gives with p, building CIDs as builder says
+// (the CID version and hash function), and returns the root CID and the
+// distinct blocks' count and total size. It keeps no block, so it can tell
+// what CID a stream of any size would get with p without storing it.
+func Root(ctx context.Context, r io.Reader, builder cid.Builder, p Profile) (cid.Cid, carfile.Stats, error) {
+	d := &countDAG{seen: map[string]bool{}}
+	dbp := h.DagBuilderParams{
+		Dagserv:    d,
+		Maxlinks:   p.MaxLinks,
+		RawLeaves:  p.RawLeaves,
+		CidBuilder: builder,
+	}
+	db, err := dbp.New(chunker.NewSizeSplitter(&ctxReader{ctx: ctx, r: bufio.NewReaderSize(r, 1<<20)}, p.ChunkSize))
+	if err != nil {
+		return cid.Undef, carfile.Stats{}, err
+	}
+	var root format.Node
+	if p.Trickle {
+		root, err = trickle.Layout(db)
+	} else {
+		root, err = balanced.Layout(db)
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return cid.Undef, carfile.Stats{}, ctx.Err()
+		}
+		return cid.Undef, carfile.Stats{}, err
+	}
+	return root.Cid(), d.st, nil
+}
+
+// countDAG is the write side of a DAGService that keeps no node, only the
+// count and total size of the distinct ones added.
+type countDAG struct {
+	seen map[string]bool
+	st   carfile.Stats
+}
+
+func (d *countDAG) Add(_ context.Context, n format.Node) error {
+	if k := n.Cid().KeyString(); !d.seen[k] {
+		d.seen[k] = true
+		d.st.Blocks++
+		d.st.Bytes += int64(len(n.RawData()))
+	}
+	return nil
+}
+
+func (d *countDAG) AddMany(ctx context.Context, ns []format.Node) error {
+	for _, n := range ns {
+		d.Add(ctx, n)
+	}
+	return nil
+}
+
+func (d *countDAG) Get(_ context.Context, c cid.Cid) (format.Node, error) {
+	return nil, format.ErrNotFound{Cid: c}
+}
+
+func (d *countDAG) GetMany(_ context.Context, cs []cid.Cid) <-chan *format.NodeOption {
+	ch := make(chan *format.NodeOption, len(cs))
+	for _, c := range cs {
+		ch <- &format.NodeOption{Err: format.ErrNotFound{Cid: c}}
+	}
+	close(ch)
+	return ch
+}
+
+func (d *countDAG) Remove(context.Context, cid.Cid) error       { return nil }
+func (d *countDAG) RemoveMany(context.Context, []cid.Cid) error { return nil }
+
 // spoolDAG is the write side of a DAGService over a spool. The importer only
 // adds nodes; it never reads them back.
 type spoolDAG struct{ s *carfile.Store }

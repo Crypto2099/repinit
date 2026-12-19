@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/crypto2099/repinit/internal/blockfrost"
 	"github.com/crypto2099/repinit/internal/kubo"
 	"github.com/crypto2099/repinit/internal/manifest"
 	"github.com/crypto2099/repinit/internal/report"
@@ -22,10 +21,10 @@ const (
 )
 
 // pinOnFilebase is step 6: pin every backed-up CID in the user's Filebase
-// bucket, then read each one back from Filebase and check it. It returns a
-// note for the report if the step could not run or stopped early, and the
-// reason it stopped, if it did.
-func pinOnFilebase(ctx context.Context, u *UI, m *manifest.Manifest, opt Options, logger *slog.Logger) (string, error) {
+// bucket, except those in leave, then read each one back from Filebase and
+// check it. It returns a note for the report if the step could not run or
+// stopped early, and the reason it stopped, if it did.
+func pinOnFilebase(ctx context.Context, u *UI, m *manifest.Manifest, opt Options, leave map[string]*restore.NotSentError, logger *slog.Logger) (string, error) {
 	if strings.EqualFold(opt.Filebase, "none") {
 		u.Say("Not using Filebase.")
 		return "", nil
@@ -35,7 +34,7 @@ func pinOnFilebase(ctx context.Context, u *UI, m *manifest.Manifest, opt Options
 		return "", nil
 	}
 	backedUp := report.Tally(m).BackedUp
-	earlier := pinCounts(m, manifest.KindFilebase, false).pinned
+	earlier := pinCounts(m, manifest.KindFilebase, false, nil).pinned
 	u.Say("Filebase is a pinning service: it keeps your files on IPFS on its own")
 	u.Say("servers, so marketplaces and wallets can load them whether or not your")
 	u.Say("computer is on. Blockfrost recommends it for IPFS. Its free plan holds up")
@@ -70,6 +69,7 @@ func pinOnFilebase(ctx context.Context, u *UI, m *manifest.Manifest, opt Options
 		on:       "on Filebase",
 		room:     func(c counts) (bool, error) { return filebaseRoom(u, c) },
 		stopNote: filebaseStopNote,
+		leave:    leave,
 	}, opt, logger)
 }
 
@@ -95,11 +95,9 @@ func filebaseToken(ctx context.Context, u *UI, opt Options, logger *slog.Logger)
 			u.Say("Not using Filebase.")
 			return nil, ""
 		}
-		// A project ID still on the clipboard would otherwise be sent to
-		// Filebase.
-		if blockfrost.LooksLikeProjectID(tok) {
-			u.Say("That looks like your Blockfrost project ID, not a Filebase token, so it was")
-			u.Say("not sent anywhere. Copy the Secret Access Token from Filebase's Access Keys page.")
+		// A project ID or a Pinata JWT still on the clipboard would
+		// otherwise be sent to Filebase.
+		if refuseSecret(u, tok, "a Filebase token", "Copy the Secret Access Token from\nFilebase's Access Keys page.", secretFilebase) {
 			continue
 		}
 		d := restore.NewFilebase(base, tok)

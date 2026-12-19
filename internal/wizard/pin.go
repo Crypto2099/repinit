@@ -173,6 +173,14 @@ type target struct {
 	// ahead.
 	room     func(counts) (bool, error)
 	stopNote func(error) string
+	// leave holds files not to send there, with the reason recorded for
+	// each.
+	leave map[string]*restore.NotSentError
+	// question, if set, asks whether to pin, in place of the usual one.
+	question func(counts) string
+	// workers, if set, says how many files to work on at once, in place
+	// of the -concurrency option. It is asked after room.
+	workers func() int
 }
 
 // pinAll pins every backed-up CID at t, then reads each one back and checks
@@ -184,11 +192,14 @@ func pinAll(ctx context.Context, u *UI, m *manifest.Manifest, t target, opt Opti
 	// Files pinned there by an earlier run are asked about first, whatever
 	// happens next, so none is counted as pinned without this run's word
 	// from the destination. Any it has lost are recorded as failed and are
-	// offered again with the rest.
-	before := pinCounts(m, id, false).pinned
-	if before > 0 && !opt.Reverify {
+	// offered again with the rest. With -reverify, every file is pinned
+	// and checked again except those left out, so only those are asked
+	// about here.
+	before := pinCounts(m, id, opt.Reverify, t.leave).pinned
+	if before > 0 {
 		u.Say("Checking that the %d files pinned %s by an earlier run are still there.", before, t.on)
-		res, err := runRestore(ctx, m, restore.Config{Dest: t.dest, Concurrency: opt.Concurrency, ConfirmOnly: true})
+		res, err := runRestore(ctx, m, restore.Config{Dest: t.dest, Concurrency: opt.Concurrency, ConfirmOnly: true,
+			Recheck: opt.Reverify, Leave: t.leave})
 		if err != nil {
 			u.Say("The check could not run: %v", err)
 			logger.Error("restore confirm", "dest", id, "err", err)
@@ -212,33 +223,43 @@ func pinAll(ctx context.Context, u *UI, m *manifest.Manifest, t target, opt Opti
 		u.Blank()
 	}
 
-	c := pinCounts(m, id, opt.Reverify)
+	c := pinCounts(m, id, opt.Reverify, t.leave)
 	todo := c.todo
-	if todo == 0 {
+	if todo == 0 && c.left == 0 {
 		return "", nil
 	}
-	if t.room != nil {
-		if ok, err := t.room(c); err != nil || !ok {
+	if todo > 0 {
+		if t.room != nil {
+			if ok, err := t.room(c); err != nil || !ok {
+				u.Say("Nothing was pinned.")
+				return "", nil
+			}
+		}
+		q := fmt.Sprintf("Pin %d backed-up files %s?", todo, t.on)
+		if todo == 1 {
+			q = fmt.Sprintf("Pin the 1 backed-up file not pinned %s?", t.on)
+		}
+		if t.question != nil {
+			q = t.question(c)
+		}
+		yes, err := u.YesNo(q, true)
+		if err != nil || !yes {
 			u.Say("Nothing was pinned.")
 			return "", nil
 		}
+		u.Blank()
 	}
-	q := fmt.Sprintf("Pin %d backed-up files %s?", todo, t.on)
-	if todo == 1 {
-		q = fmt.Sprintf("Pin the 1 backed-up file not pinned %s?", t.on)
+	workers := opt.Concurrency
+	if t.workers != nil {
+		workers = t.workers()
 	}
-	yes, err := u.YesNo(q, true)
-	if err != nil || !yes {
-		u.Say("Nothing was pinned.")
-		return "", nil
-	}
-	u.Blank()
 
 	res, err := runRestore(ctx, m, restore.Config{
 		Dest:        t.dest,
-		Concurrency: opt.Concurrency,
+		Concurrency: workers,
 		Recheck:     opt.Reverify,
 		SkipConfirm: true,
+		Leave:       t.leave,
 		OnEvent: func(e restore.Event) {
 			switch e.Kind {
 			case restore.EvPinned:
@@ -247,6 +268,10 @@ func pinAll(ctx context.Context, u *UI, m *manifest.Manifest, t target, opt Opti
 			case restore.EvFailed:
 				u.Say("[%d/%d] NOT PINNED  %s  (%v)", e.Done, e.Total, e.CID, e.Err)
 				logger.Warn("not pinned", "cid", e.CID, "dest", id, "err", e.Err)
+			case restore.EvNotSent:
+				// Not a failure: nothing was sent, for the reason given.
+				u.Say("[%d/%d] not sent    %s  (%s)", e.Done, e.Total, e.CID, strings.TrimPrefix(e.Err.Error(), "not sent: "))
+				logger.Info("not sent", "cid", e.CID, "dest", id, "why", e.Err)
 			}
 		},
 	})
@@ -255,7 +280,7 @@ func pinAll(ctx context.Context, u *UI, m *manifest.Manifest, t target, opt Opti
 		logger.Error("restore", "dest", id, "err", err)
 		return "Pinning " + t.on + " could not run: " + err.Error(), err
 	}
-	logger.Info("restore done", "dest", id, "total", res.Total, "new", res.Pinned, "failed", res.Failed, "remaining", res.Remaining)
+	logger.Info("restore done", "dest", id, "total", res.Total, "new", res.Pinned, "failed", res.Failed, "not_sent", res.NotSent, "remaining", res.Remaining)
 	return t.stopNote(res.Stopped), res.Stopped
 }
 
@@ -280,25 +305,34 @@ func isAre(n int) string {
 type counts struct {
 	pinned, todo           int
 	pinnedBytes, todoBytes int64
+	// left are not pinned there and are to be left out.
+	left int
 }
 
 // pinCounts counts the backed-up CIDs recorded as pinned at the
-// destination, and those still to pin, with their sizes. With all, every
-// backed-up CID is to pin.
-func pinCounts(m *manifest.Manifest, destID string, all bool) counts {
+// destination, those still to pin, with their sizes, and those to leave
+// out. With all, every backed-up CID not left out is to pin.
+func pinCounts(m *manifest.Manifest, destID string, all bool, leave map[string]*restore.NotSentError) counts {
 	var c counts
 	m.View(func(m *manifest.Manifest) {
 		for _, p := range m.Pins {
 			if report.Categorize(p) != report.CatBackedUp {
 				continue
 			}
-			if r := p.Restores[destID]; r != nil && r.Status == manifest.RestoreOK && !all {
+			ok := false
+			if r := p.Restores[destID]; r != nil && r.Status == manifest.RestoreOK {
+				ok = true
+			}
+			switch {
+			case ok && (!all || leave[p.CID] != nil):
 				c.pinned++
 				c.pinnedBytes += p.Backup.Bytes
-				continue
+			case leave[p.CID] != nil:
+				c.left++
+			default:
+				c.todo++
+				c.todoBytes += p.Backup.Bytes
 			}
-			c.todo++
-			c.todoBytes += p.Backup.Bytes
 		}
 	})
 	return c

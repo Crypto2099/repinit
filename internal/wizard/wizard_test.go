@@ -178,6 +178,12 @@ func runFrom(t *testing.T, opt Options, in io.Reader) string {
 	if opt.FilebaseRetryWait == nil {
 		opt.FilebaseRetryWait = func(int) time.Duration { return time.Millisecond }
 	}
+	if opt.PinataRetryWait == nil {
+		opt.PinataRetryWait = func(int) time.Duration { return time.Millisecond }
+	}
+	if opt.PinataPace == 0 {
+		opt.PinataPace = time.Microsecond
+	}
 	err := Run(context.Background(), NewTestUI(in, &out), opt)
 	if testing.Verbose() {
 		t.Log("\n" + out.String())
@@ -270,7 +276,7 @@ func TestWizardWithNoNodeRecommendsKubo(t *testing.T) {
 		desktopInstallURL,
 		"Look for an IPFS node on this computer? [y/N]",
 		"Not using an IPFS node. To pin your files on one later",
-		"Step 6 of 6",
+		"Step 6 of 7",
 		"Backed up and checked: 2 of 2",
 	} {
 		if !strings.Contains(out, s) {
@@ -431,7 +437,7 @@ func TestWizardRefusesAProjectIDAsANodeAddress(t *testing.T) {
 	// The ID; yes to a node elsewhere; the ID again by mistake; a real
 	// address that does not answer; no to trying another.
 	out := run(t, Options{Dir: dir, LocalNode: gone.URL, BlockfrostURL: bf.URL}, secretID+"\ny\n"+secretID+"\n"+gone.URL+"\nn\n")
-	if !strings.Contains(out, "That looks like a Blockfrost project ID, not a node address") {
+	if !strings.Contains(out, "That looks like your Blockfrost project ID, not a node address") {
 		t.Errorf("output:\n%s", out)
 	}
 	if strings.Contains(out, secretID) {
