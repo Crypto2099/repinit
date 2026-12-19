@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // IdleTimeout returns a context that is cancelled when Touch has not been
@@ -82,9 +83,13 @@ func Snippet(r io.Reader, n int64) string {
 	return Clean(s, int(n))
 }
 
-// Clean makes text from a remote service safe to print and store: control
-// characters, including the escape that starts terminal control sequences,
-// become spaces, and the result is cut to n runes.
+// Clean makes text from a remote service safe to print and store. Control
+// characters (C0, DEL and C1, including the escape that starts terminal
+// control sequences) and the line and paragraph separators (Unicode
+// categories Zl and Zp) become spaces. Format characters (category Cf, such
+// as the bidirectional overrides U+202E and U+2066 and the zero-width space
+// U+200B) are dropped, because they can reorder or hide the text around them
+// when it is shown. The result is cut to n runes.
 func Clean(s string, n int) string {
 	out := make([]rune, 0, len(s))
 	for _, r := range s {
@@ -92,8 +97,11 @@ func Clean(s string, n int) string {
 			out = append(out, '…')
 			break
 		}
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+		switch {
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) || unicode.In(r, unicode.Zl, unicode.Zp):
 			r = ' '
+		case unicode.Is(unicode.Cf, r):
+			continue
 		}
 		out = append(out, r)
 	}
