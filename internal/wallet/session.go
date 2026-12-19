@@ -386,7 +386,7 @@ func (s *Session) SummarizeFor(limit, maxFile int64) CheckSummary {
 	if s.p == nil {
 		return c
 	}
-	sel := selectTargetsMax(s.p, s.checks, limit, limit, maxFile)
+	sel := selectTargetsHave(s.p, s.checks, limit, limit, maxFile, s.saved())
 	s.leaveOutBigger(sel, limit, limit, maxFile)
 	c.Targets = len(s.p.targets)
 	for _, t := range s.p.targets {
@@ -426,6 +426,25 @@ func (s *Session) SummarizeFor(limit, maxFile int64) CheckSummary {
 		}
 	}
 	return c
+}
+
+// saved is the set of CIDs (canonical) whose verified backup is on disk.
+func (s *Session) saved() map[string]bool {
+	have := map[string]bool{}
+	m, err := s.manifest()
+	if err != nil {
+		return have
+	}
+	m.View(func(m *manifest.Manifest) {
+		for _, p := range m.Pins {
+			if p.Backup != nil && p.Backup.Status == manifest.BackupOK {
+				if c, err := cid.Decode(p.CID); err == nil {
+					have[canonical(c)] = true
+				}
+			}
+		}
+	})
+	return have
 }
 
 // leaveOutBigger leaves out the content an earlier run stopped on because it
@@ -500,17 +519,8 @@ func (s *Session) Select(ctx context.Context, ch Choices) (Selection, error) {
 	}
 	// Content an earlier run saved and verified stays chosen whatever this
 	// run's answers are: it is on disk, so the report counts it.
-	if m, err := s.manifest(); err == nil {
-		have := map[string]bool{}
-		m.View(func(m *manifest.Manifest) {
-			for _, p := range m.Pins {
-				if p.Backup != nil && p.Backup.Status == manifest.BackupOK {
-					if c, err := cid.Decode(p.CID); err == nil {
-						have[canonical(c)] = true
-					}
-				}
-			}
-		})
+	have := s.saved()
+	{
 		asked := other
 		other = func(k string) bool {
 			if asked(k) {
@@ -526,7 +536,7 @@ func (s *Session) Select(ctx context.Context, ch Choices) (Selection, error) {
 	}
 	s.p = buildPlan(s.records, other)
 	s.rows, s.bres = nil, nil
-	s.sel = selectTargetsMax(s.p, s.checks, ch.Cap, ch.OtherCap, ch.MaxFile)
+	s.sel = selectTargetsHave(s.p, s.checks, ch.Cap, ch.OtherCap, ch.MaxFile, have)
 	s.leaveOutBigger(s.sel, ch.Cap, ch.OtherCap, ch.MaxFile)
 	printSelection(s.out, s.sel)
 	if err := writeOthers(s.o.Dir, s.p, s.checks); err != nil {

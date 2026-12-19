@@ -547,6 +547,13 @@ func selectTargets(p *bplan, checks map[string]*checkRec, capBase, capOther int6
 // drive can hold, 0 for none: content over it is left out whatever the
 // limits say.
 func selectTargetsMax(p *bplan, checks map[string]*checkRec, capBase, capOther, maxFile int64) *selection {
+	return selectTargetsHave(p, checks, capBase, capOther, maxFile, nil)
+}
+
+// selectTargetsHave is selectTargetsMax for a folder where the content of
+// some CIDs (canonical, in have) is already saved and verified: that content
+// is kept whatever the limits and the drive say now, and is not fetched again.
+func selectTargetsHave(p *bplan, checks map[string]*checkRec, capBase, capOther, maxFile int64, have map[string]bool) *selection {
 	s := &selection{state: map[string]string{}, end: map[string]string{}, cap: capBase, otherCap: capOther, limitOf: map[string]int64{}}
 	seen := map[string]bool{}
 	for _, t := range p.targets {
@@ -573,6 +580,13 @@ func selectTargetsMax(p *bplan, checks map[string]*checkRec, capBase, capOther, 
 			s.state[t.Key] = selListed
 		case r.Kind != "file" && r.Kind != "directory" && r.Kind != "directory, sharded":
 			s.state[t.Key] = selNotFile
+		case have[canonical(end)]:
+			s.state[t.Key] = selBackup
+			s.limitOf[canonical(end)] = 0
+			if !seen[canonical(end)] {
+				seen[canonical(end)] = true
+				s.backup = append(s.backup, pinPlan{CID: r.End, Size: int64(min(r.DAGBytes, math.MaxInt64))})
+			}
 		case limit(t, capBase, capOther) > 0 && r.DAGBytes > uint64(limit(t, capBase, capOther)):
 			s.state[t.Key] = selTooLarge
 		case maxFile > 0 && r.DAGBytes > uint64(maxFile):
@@ -597,6 +611,9 @@ func selectTargetsMax(p *bplan, checks map[string]*checkRec, capBase, capOther, 
 		// No download may pass what the drive can hold, whatever the root
 		// block declared.
 		for k, v := range s.limitOf {
+			if v == 0 && have[k] {
+				continue
+			}
 			if v == 0 || v > maxFile {
 				s.limitOf[k] = maxFile
 			}

@@ -218,3 +218,39 @@ func TestWalletFlowOtherFlagStillAsksAboutFilesOver100MB(t *testing.T) {
 		need(t, out, "The 1 file over 100 MB is 150.0 MB.", "Save it too? [y/N]", tc.want)
 	}
 }
+
+// A file over 100 MB that a run saved after a yes stays saved on a re-run
+// that answers Enter everywhere: it is counted, and not asked for again.
+func TestWalletFlowRerunKeepsALargeFileTheFirstRunSaved(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a 101 MB file")
+	}
+	d := testutil.NewMemDAG()
+	c := map[string]cid.Cid{"big": testutil.ImportFile(t, d, png(9, 101_000_000), testutil.KuboDefault)}
+	w := customWallet(t, c, d, map[string]string{
+		"T1": fmt.Sprintf(`{"name":"T1","image":"ipfs://%s"}`, c["big"]),
+	})
+	dir := t.TempDir()
+	out, err := runFlow(t, w.options(t, dir), consent+"y\n")
+	if err != nil {
+		t.Fatalf("first run: %v\n%s", err, out)
+	}
+	need(t, out, "Saved: 1 file")
+	raw1, car1 := w.ipfs.Count()
+	out, err = runFlow(t, w.options(t, dir), strings.Repeat("\n", 12))
+	if err != nil {
+		t.Fatalf("second run: %v\n%s", err, out)
+	}
+	need(t, out, "Saved: 1 file")
+	if strings.Contains(out, "Left out") {
+		t.Errorf("a saved file was called left out:\n%s", out)
+	}
+	rep, _ := os.ReadFile(filepath.Join(dir, "report.txt"))
+	idx, _ := os.ReadFile(filepath.Join(dir, "index.csv"))
+	if strings.Contains(string(rep), "Left out because") || strings.Contains(string(idx), "left out") {
+		t.Errorf("report or index.csv call it left out:\n%s\n%s", rep, idx)
+	}
+	if raw2, car2 := w.ipfs.Count(); raw2 != raw1 || car2 != car1 {
+		t.Errorf("the second run asked the gateway: %d,%d then %d,%d", raw1, car1, raw2, car2)
+	}
+}
