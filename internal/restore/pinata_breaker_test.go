@@ -148,7 +148,7 @@ func TestPinataHTMLFilesTheGatewayRefusesNeverStopTheRun(t *testing.T) {
 		t.Fatalf("result %+v", res)
 	}
 	r := f.restore(f.cids[0], manifest.KindPinata)
-	for _, want := range []string{"It is in your Pinata account", "this file is HTML", "only through a custom domain", "not counted as pinned", "HTTP 403"} {
+	for _, want := range []string{"It is in your Pinata account", "this file is HTML", "refuses to serve HTML from a mypinata.cloud address", "asks for a custom domain", "not counted as pinned", "HTTP 403"} {
 		if !strings.Contains(r.Error, want) {
 			t.Fatalf("record lacks %q: %+v", want, r)
 		}

@@ -119,9 +119,9 @@ const (
 	// likely about its file, and it counts toward servedLimit instead: only
 	// a long run of them shows the gateway stopped serving files.
 	failRefusal
-	// failHTML is a refusal for a file whose own bytes are HTML, which
-	// Pinata's documentation says its gateway serves only through a
-	// custom domain. It never counts.
+	// failHTML is a refusal for a file whose own bytes are HTML. Pinata's
+	// gateway answers HTTP 403 for HTML from a *.mypinata.cloud address
+	// and asks for a custom domain. It never counts.
 	failHTML
 )
 
@@ -1279,7 +1279,7 @@ func (d *Pinata) readTrouble(err error, c cid.Cid) error {
 	}
 	if html {
 		return &answerFailure{kind: failHTML, answer: answer,
-			err: fmt.Errorf("It is in your Pinata account, but it could not be checked: this file is HTML, and Pinata's documentation says its gateway serves HTML only through a custom domain, so it could not be read back and is not counted as pinned. The gateway's answer: %s", answer)}
+			err: fmt.Errorf("It is in your Pinata account, but it could not be checked: this file is HTML, and Pinata's gateway refuses to serve HTML from a mypinata.cloud address (it answers HTTP 403 and asks for a custom domain), so the file could not be read back and is not counted as pinned. The gateway's answer: %s", answer)}
 	}
 	return &answerFailure{kind: failRefusal, answer: answer, err: err}
 }
