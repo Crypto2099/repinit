@@ -89,6 +89,9 @@ type namer struct {
 	// contents never share a name.
 	claimed map[string]string
 	client  *http.Client
+	// stopped is the error that ends the run: a full disk, after which
+	// every write would fail the same way.
+	stopped error
 }
 
 // savedImage is an asset's image as it was saved: its content key and file.
@@ -141,6 +144,11 @@ func (n *namer) run(ctx context.Context) ([]indexRow, error) {
 			img = savedImage{}
 		}
 		n.one(ctx, r, &row, base, img)
+		if n.stopped != nil {
+			// Nothing more is written, and the row is not marked: the next
+			// run writes the rest.
+			return nil, n.stopped
+		}
 		if r.role == roleImage && r.item <= 0 && !hasImage && (row.Status == stSaved || row.Status == stInline) {
 			images[r.asset] = savedImage{content: n.contentOf(r), file: row.File}
 		}
@@ -229,7 +237,7 @@ func (n *namer) one(ctx context.Context, r bref, row *indexRow, base string, ima
 		row.Status = "path not followed: " + chk.PathError
 		return
 	case selLimited:
-		row.Status = "not answered: the gateways refused for coming too soon; the next run asks again"
+		row.Status = "not answered: a gateway refused for coming too soon or could not be reached; the next run asks again"
 		return
 	case selNotFile:
 		row.Status = "not a file or folder: " + chk.Kind
@@ -375,6 +383,14 @@ func setType(row *indexRow, d mediatype.Result) {
 //
 // Files are written through a temporary file beside them.
 func (n *namer) write(base, ext, content string, fill func(io.Writer) error) (string, error) {
+	name, err := n.writeFile(base, ext, content, fill)
+	if err != nil && fsutil.IsDiskFull(err) && n.stopped == nil {
+		n.stopped = fmt.Errorf("%w: %v", fsutil.ErrDiskFull, err)
+	}
+	return name, err
+}
+
+func (n *namer) writeFile(base, ext, content string, fill func(io.Writer) error) (string, error) {
 	name := base + ext
 	for k := 2; ; k++ {
 		c, ok := n.claimed[name]
@@ -427,7 +443,7 @@ func (n *namer) write(base, ext, content string, fill func(io.Writer) error) (st
 			return err
 		}
 	}
-	f, err := os.CreateTemp(media, ".named-*")
+	f, err := createTemp(media, ".named-*")
 	if err != nil {
 		return "", err
 	}
@@ -454,6 +470,16 @@ func (n *namer) saved(name, content, final string) {
 		n.written[content] = final
 	}
 }
+
+// tempFile is the file a named file is written through.
+type tempFile interface {
+	io.WriteCloser
+	Name() string
+}
+
+// createTemp makes the temporary file beside the named ones. A test
+// replaces it to fill the disk.
+var createTemp = func(dir, pattern string) (tempFile, error) { return os.CreateTemp(dir, pattern) }
 
 var errDiffers = errors.New("the file differs")
 
