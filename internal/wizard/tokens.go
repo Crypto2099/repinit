@@ -83,7 +83,10 @@ func runTokens(ctx context.Context, u *UI, opt Options, mode runMode, def string
 	logger.Info("start", "version", opt.Version, "dir", ch.dir, "mode", "tokens")
 
 	t := &tokenRun{u: u, opt: opt, dir: ch.dir, m: ch.m, logger: logger, notes: &slowNotes{now: opt.now}}
-	sess, err := wallet.OpenSession(t.walletOptions(ch.dir), &lineLog{logger: logger}, ch.lock)
+	ll := &lineLog{logger: logger, screen: func(done, total int) {
+		u.Say("Read the metadata of %s of %s %s", thousands(done), thousands(total), pick(total, "token", "tokens"))
+	}}
+	sess, err := wallet.OpenSession(t.walletOptions(ch.dir), ll, ch.lock)
 	if err != nil {
 		u.Say("Cannot use the folder %s: %v", ch.dir, err)
 		return err

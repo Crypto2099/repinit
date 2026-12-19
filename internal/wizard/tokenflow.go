@@ -48,6 +48,8 @@ type lineLog struct {
 	logger *slog.Logger
 	mu     sync.Mutex
 	part   []byte
+	// screen, when set, receives the scan's progress in the wizard's words.
+	screen func(done, total int)
 }
 
 func (l *lineLog) Write(p []byte) (int, error) {
@@ -61,6 +63,12 @@ func (l *lineLog) Write(p []byte) (int, error) {
 		}
 		if line := strings.TrimSpace(string(l.part[:i])); line != "" {
 			l.logger.Info("wallet", "line", netutil.Clean(line, 300))
+			var done, total int
+			if l.screen != nil {
+				if n, _ := fmt.Sscanf(line, "metadata read for %d of %d assets", &done, &total); n == 2 {
+					l.screen(done, total)
+				}
+			}
 		}
 		l.part = l.part[i+1:]
 	}
@@ -332,9 +340,9 @@ func (t *tokenRun) choose(ctx context.Context) error {
 		}
 		if big && maxFile > 0 {
 			if d := t.sess.SummarizeFor(0, maxFile); d.OverDrive > 0 {
-				u.Say("%s of them are over 4 GB. This drive is formatted as FAT32, which cannot hold a", thousands(d.OverDrive))
-				u.Say("file that large, so they are left out, and the report says why. A drive formatted")
-				u.Say("as NTFS or exFAT can hold them.")
+				u.Say("%s over 4 GB. This drive is formatted as FAT32, which cannot hold a file that", thousands(d.OverDrive)+pick(d.OverDrive, " of them is", " of them are"))
+				u.Say("large, so they are left out, and the report says why. A drive formatted as NTFS")
+				u.Say("or exFAT can hold them.")
 			}
 		}
 	}
@@ -362,7 +370,22 @@ func (t *tokenRun) choose(ctx context.Context) error {
 		note := ""
 		if !big && sum.OtherOver > 0 {
 			n, size = n-sum.OtherOver, size-sum.OtherOverBytes
-			note = fmt.Sprintf(" (%s more are over 100 MB and stay out)", thousands(sum.OtherOver))
+			note = fmt.Sprintf(" (%s over 100 MB and stays out unless you say otherwise)", thousands(sum.OtherOver)+pick(sum.OtherOver, " more is", " more are"))
+		}
+		if n == 0 && !big && sum.OtherOver > 0 {
+			// Everything outside image, files and logo is over 100 MB.
+			u.Blank()
+			u.Say("%s named by something other than a token's image, files or logo, such as", thousands(sum.OtherOver)+pick(sum.OtherOver, " file is", " files are"))
+			u.Say("downloads, print files and source files, and %s over 100 MB: %s in all.", pick(sum.OtherOver, "it is", "they are"), humanBytes(sum.OtherOverBytes))
+			u.Say("others.csv lists every one of them.")
+			yes, err := u.YesNo("Save them?", false)
+			if err != nil {
+				return err
+			}
+			if yes {
+				other = func(string) bool { return true }
+				otherCap = 0
+			}
 		}
 		if n > 0 {
 			u.Blank()
@@ -377,6 +400,15 @@ func (t *tokenRun) choose(ctx context.Context) error {
 				other = func(string) bool { return true }
 				if big {
 					otherCap = 0
+				} else if sum.OtherOver > 0 {
+					u.Say("%s over 100 MB, %s in all.", thousands(sum.OtherOver)+pick(sum.OtherOver, " of them is", " of them are"), humanBytes(sum.OtherOverBytes))
+					more, err := u.YesNo("Save those too?", false)
+					if err != nil {
+						return err
+					}
+					if more {
+						otherCap = 0
+					}
 				}
 			}
 		}
@@ -519,7 +551,18 @@ func (t *tokenRun) report() {
 	if n := o.NotFound; n > 0 {
 		u.Blank()
 		u.Say("Not found anywhere: %s. Ask the people behind the project for the originals,", nFiles(n))
-		u.Say("and run the program again later, as content sometimes comes back.")
+		u.Say("and run the program again later with the same folder; answer yes when it asks")
+		u.Say("\"Look for them again?\", as content sometimes comes back.")
+	}
+	if n := o.Web + o.Arweave; n > 0 {
+		u.Blank()
+		u.Say("On the web or on Arweave, not saved: %s. This program saves files from IPFS", nFiles(n))
+		u.Say("only; index.csv lists these addresses.")
+	}
+	if n := o.PathNot; n > 0 {
+		u.Blank()
+		u.Say("Pointing into a folder that has no file of the name the token gives: %s. The", nFiles(n))
+		u.Say("folder was found, so running again will not change this; index.csv lists them.")
 	}
 	if n := o.NotAnswered + o.Failed + o.NotYet; n > 0 {
 		u.Blank()
@@ -529,7 +572,8 @@ func (t *tokenRun) report() {
 	if n := o.LeftOut - o.DriveFull; n > 0 {
 		u.Blank()
 		u.Say("Left out for their size: %s. Run the program again and answer yes to the", nFiles(n))
-		u.Say("question about large files to save them.")
+		u.Say("question about large files. For downloads and print files, answer yes to the")
+		u.Say("question about them and then to the one about those over 100 MB.")
 	}
 	if n := o.DriveFull; n > 0 {
 		u.Blank()

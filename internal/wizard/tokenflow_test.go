@@ -161,6 +161,7 @@ func TestWalletFlowFromTheAddressToTheReportAndAgain(t *testing.T) {
 		"Step 4 of 7: your own IPFS node (optional)",
 		"Step 5 of 7: finding the files",
 		"Checking 6 files",
+		"Read the metadata of 5 of 5 tokens",
 		"Checked 6 files:",
 		"found: 5",
 		"not found anywhere (nobody announces them and no gateway has them): 1",

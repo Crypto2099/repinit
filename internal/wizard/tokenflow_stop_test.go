@@ -30,6 +30,8 @@ import (
 type failing struct {
 	flowSession
 	backup, naming, check bool
+	// namingErr, when set, is what naming the files fails with.
+	namingErr error
 }
 
 func (f failing) Backup(ctx context.Context, bo wallet.BackupOptions) (backup.Result, error) {
@@ -47,6 +49,9 @@ func (f failing) Check(ctx context.Context, co wallet.CheckOptions) error {
 }
 
 func (f failing) NameFiles(ctx context.Context) error {
+	if f.namingErr != nil {
+		return f.namingErr
+	}
 	if f.naming {
 		return fmt.Errorf("%w: write: no space left on device", fsutil.ErrDiskFull)
 	}
@@ -192,7 +197,7 @@ func TestWalletFlowLeavesOutWhatAFat32DriveCannotHold(t *testing.T) {
 		t.Fatalf("Run: %v\n%s", err, out)
 	}
 	need(t, out,
-		"1 of them are over 4 GB. This drive is formatted as FAT32",
+		"1 of them is over 4 GB. This drive is formatted as FAT32",
 		"Left out because the drive's format cannot hold them: 1 file",
 	)
 	if strings.Contains(out, "NOT SAVED") {

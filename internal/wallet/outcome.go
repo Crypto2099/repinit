@@ -226,19 +226,23 @@ func writeAdvice(b *strings.Builder, o Outcome) {
 	say(o.NotFound,
 		fmt.Sprintf("Not found anywhere on the IPFS network: %s. Nobody announced them and no public", files(o.NotFound)),
 		"gateway had them. Ask the people behind the project for the original files, and keep",
-		"any originals you have. Run the program again later with the same folder: content",
-		"sometimes comes back.")
+		"any originals you have. Run the program again later with the same folder and answer",
+		"yes when it asks \"Look for them again?\". Content sometimes comes back.")
+	say(o.Web+o.Arweave,
+		fmt.Sprintf("On the web or on Arweave, not saved: %s. This program saves files from IPFS only;", files(o.Web+o.Arweave)),
+		"index.csv lists these addresses. They do not depend on Blockfrost or on IPFS.")
 	say(o.NotAnswered+o.Failed+o.NotYet,
 		fmt.Sprintf("Not saved this time: %s. A gateway was busy or could not be reached, or a", files(o.NotAnswered+o.Failed+o.NotYet)),
 		"transfer broke off. Run the program again with the same folder. It asks again for",
 		"these files only.")
 	say(o.PathNot,
-		fmt.Sprintf("Pointing into a folder in a way that could not be followed: %s. They are listed", files(o.PathNot)),
-		"below. Run the program again later; if they stay the same, the folder is not what the",
-		"token says it is.")
+		fmt.Sprintf("Pointing into a folder that has no file of the name the token gives: %s. The folder", files(o.PathNot)),
+		"was found, so running again will not change this. index.csv lists them. Ask the people",
+		"behind the project.")
 	say(o.LeftOut-o.DriveFull,
 		fmt.Sprintf("Left out because of their size: %s. Run the program again with the same folder", files(o.LeftOut-o.DriveFull)),
-		"and answer yes to the question about large files to save them.")
+		"and answer yes to the question about large files. For downloads and print files, answer",
+		"yes to the question about them, and then yes to the one about those over 100 MB.")
 	say(o.DriveFull,
 		fmt.Sprintf("Left out because they are too large for the format of the drive this folder is on:"),
 		fmt.Sprintf("%s. Choose a folder on a drive formatted as NTFS or exFAT to save them.", files(o.DriveFull)))
