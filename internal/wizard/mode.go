@@ -110,13 +110,14 @@ var defaultFolders = map[runMode]string{
 
 // chooseMode asks what to back up. A folder given with -dir that already
 // holds a backup answers it, and the wizard says so.
-func chooseMode(u *UI, opt Options) (runMode, error) {
+func chooseMode(u *UI, opt Options) (runMode, string, error) {
 	def := modeBlockfrost
+	foundDir := ""
 	if opt.Dir != "" {
 		if secretShape(opt.Dir) == notASecret || existingHexFolder(opt.Dir) {
 			if f := peekFolder(resolveDir(opt.Dir)); f.kind != folderNew {
 				u.Say("The folder you gave already holds %s, so this run continues it.", f.describeKind())
-				return f.kind.mode(), nil
+				return f.kind.mode(), "", nil
 			}
 		}
 	} else {
@@ -124,13 +125,13 @@ func chooseMode(u *UI, opt Options) (runMode, error) {
 		// the one default folder that holds a backup.
 		found := 0
 		for _, mode := range []runMode{modeBlockfrost, modeWallet, modePolicy} {
-			if f := peekFolder(defaultDirNamed(defaultFolders[mode])); f.kind != folderNew {
+			if dir := defaultDirNamed(defaultFolders[mode]); peekFolder(dir).kind != folderNew {
 				found++
-				def = f.kind.mode()
+				def, foundDir = peekFolder(dir).kind.mode(), dir
 			}
 		}
 		if found != 1 {
-			def = modeBlockfrost
+			def, foundDir = modeBlockfrost, ""
 		}
 	}
 	u.Say("What do you want to back up?")
@@ -143,18 +144,28 @@ func chooseMode(u *UI, opt Options) (runMode, error) {
 	for {
 		a, err := u.Ask("Choose 1, 2 or 3", fmt.Sprint(int(def)))
 		if err != nil {
-			return 0, err
+			return 0, "", err
 		}
+		var mode runMode
 		switch a {
 		case "1":
-			return modeBlockfrost, nil
+			mode = modeBlockfrost
 		case "2":
-			return modeWallet, nil
+			mode = modeWallet
 		case "3":
-			return modePolicy, nil
+			mode = modePolicy
+		default:
+			// What was typed is not repeated.
+			u.Say("Please type 1, 2 or 3.")
+			continue
 		}
-		// What was typed is not repeated.
-		u.Say("Please type 1, 2 or 3.")
+		// The folder offered follows what the default folder holds, not the
+		// mode's own name: a wallet saved under mode 3 is in the policy
+		// folder.
+		if mode == def {
+			return mode, foundDir, nil
+		}
+		return mode, "", nil
 	}
 }
 
@@ -184,8 +195,10 @@ type chosen struct {
 // before anything is written to it, so a folder that is turned down gets no
 // log line. A folder that holds another kind of backup is not used, and an
 // asked-for folder is asked for again, with the next free name offered.
-func chooseFolder(u *UI, opt Options, mode runMode) (*chosen, error) {
-	def := defaultDirNamed(defaultFolders[mode])
+func chooseFolder(u *UI, opt Options, mode runMode, def string) (*chosen, error) {
+	if def == "" {
+		def = defaultDirNamed(defaultFolders[mode])
+	}
 	for {
 		dir, err := chooseDirAt(u, opt.Dir, def)
 		if err != nil {
@@ -215,9 +228,11 @@ func chooseFolder(u *UI, opt Options, mode runMode) (*chosen, error) {
 				return nil, err
 			}
 			if opt.Dir != "" {
-				return nil, errors.New("this folder cannot be used for this backup")
+				return nil, errors.New("another folder is needed: run the program again with -dir naming one, or without -dir to choose one")
 			}
-			def = nextFreeDir(def)
+			if peekFolder(def).kind != folderNew {
+				def = nextFreeDir(def)
+			}
 			continue
 		}
 		return &chosen{dir: dir, lock: lock, m: m, info: info}, nil

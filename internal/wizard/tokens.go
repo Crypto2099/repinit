@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -35,14 +36,14 @@ type tokenRun struct {
 }
 
 // runTokens backs up the files of the tokens in a wallet or under a policy.
-func runTokens(ctx context.Context, u *UI, opt Options, mode runMode) error {
+func runTokens(ctx context.Context, u *UI, opt Options, mode runMode, def string) error {
 	u.Say("This reads public information only. It never needs a recovery phrase or any")
 	u.Say("key, signs nothing and moves nothing. It saves a checked copy of each file on")
 	u.Say("this computer, named after its token, and says which files it could not find.")
 	u.Say("Pinning these files on a service comes in a later version.")
 
 	u.Heading("Step 1 of 7: where to keep the backup")
-	ch, err := chooseFolder(u, opt, mode)
+	ch, err := chooseFolder(u, opt, mode, def)
 	if err != nil {
 		return err
 	}
@@ -51,7 +52,7 @@ func runTokens(ctx context.Context, u *UI, opt Options, mode runMode) error {
 	defer closeLog()
 	logger.Info("start", "version", opt.Version, "dir", ch.dir, "mode", "tokens")
 
-	sess, err := wallet.OpenSession(wallet.Options{Dir: ch.dir}, u.out, ch.lock)
+	sess, err := wallet.OpenSession(wallet.Options{Dir: ch.dir, Manifest: ch.m}, u.out, ch.lock)
 	if err != nil {
 		u.Say("Cannot use the folder %s: %v", ch.dir, err)
 		return err
@@ -224,6 +225,10 @@ func (t *tokenRun) consent(in wallet.Input) bool {
 	u.Say("The %s is sent to Koios (%s), a public service, which sees it", what, hostOf(t.koiosURL()))
 	u.Say("together with this computer's IP address. It lists the %s tokens and their", owner)
 	u.Say("metadata.")
+	if t.opt.KoiosToken != "" {
+		u.Say("A Koios token is in use. Koios links each token to its owner's wallet account,")
+		u.Say("so Koios can tie this %s to that account.", what)
+	}
 	if sent := t.sentTo(); sent != "" {
 		u.Say("After that, only the files' CIDs, never the %s, are sent: %s", what, sent)
 		u.Say("They see this computer's IP address and which files it asks for.")
@@ -249,6 +254,9 @@ func (t *tokenRun) sentTo() string {
 		parts = append(parts, "to the public gateway "+hosts[0]+", which sends the files")
 	default:
 		parts = append(parts, "to the public gateways "+strings.Join(hosts[:len(hosts)-1], ", ")+" and "+hosts[len(hosts)-1]+", which send the files")
+	}
+	if len(parts) == 0 {
+		return ""
 	}
 	return strings.Join(parts, ", and ") + "."
 }
@@ -316,11 +324,11 @@ func (t *tokenRun) scan(ctx context.Context, in wallet.Input) error {
 	}
 	so := in.ScanOptions(historyLimit)
 	so.Token = t.opt.KoiosToken != ""
-	u.Say("Asking Koios for the tokens. This takes a few minutes for a large wallet.")
+	u.Say("Asking Koios for the tokens. This takes a few minutes for a large wallet or policy.")
 	t.logger.Info("scan", "kind", inputName(in))
 	res, err := t.sess.Scan(ctx, c, so)
 	if err != nil {
-		return t.scanStopped(ctx, err)
+		return t.scanStopped(ctx, in, err)
 	}
 	t.logger.Info("scan done", "assets", res.Assets, "requests", res.Requests)
 	err = t.m.Update(func(m *manifest.Manifest) error {
@@ -336,33 +344,63 @@ func (t *tokenRun) scan(ctx context.Context, in wallet.Input) error {
 	return nil
 }
 
-// scanStopped says in plain words why a scan did not finish. The scan the
-// folder held before stays as it was.
-func (t *tokenRun) scanStopped(ctx context.Context, err error) error {
+// errInterrupted ends the run when the user interrupted the scan.
+var errInterrupted = errors.New("the scan was interrupted")
+
+// errScanFailed ends the run when Koios could not give the tokens. What
+// Koios said is in the log only, with the address taken out.
+var errScanFailed = errors.New("the tokens could not be read from Koios")
+
+// scrub takes the address that was sent out of remote or error text, so that
+// it reaches neither the screen nor the log whatever a server repeats.
+func scrub(s string, in wallet.Input) string {
+	s = netutil.Clean(s, 400)
+	if in.Kind == wallet.InputWallet && in.Address != "" {
+		s = regexp.MustCompile(`(?i)`+regexp.QuoteMeta(in.Address)).ReplaceAllString(s, in.Short)
+	}
+	return s
+}
+
+// scanStopped says in plain words why a scan did not finish, and returns the
+// error that ends the run: nothing Koios said reaches the caller. The scan
+// the folder held before stays as it was.
+func (t *tokenRun) scanStopped(ctx context.Context, in wallet.Input, err error) error {
 	u := t.u
-	t.logger.Error("scan stopped", "err", netutil.Clean(err.Error(), 400))
+	t.logger.Error("scan stopped", "err", scrub(err.Error(), in))
 	var rl *koios.RateLimitError
+	var big *koios.BodyTooLargeError
+	var slow *koios.TimeoutError
+	var he *koios.HTTPError
 	switch {
 	case errors.Is(err, context.Canceled) || ctx.Err() != nil:
 		u.Say("The scan was interrupted and nothing more was sent. Run the program again")
 		u.Say("with the same folder to continue.")
-		return nil
+		return errInterrupted
 	case errors.As(err, &rl):
 		wait := "at least a minute"
 		if rl.RetryAfter > time.Minute {
 			wait = "at least " + rl.RetryAfter.Round(time.Minute).String()
 		}
 		u.Say("Koios, the public service that lists the tokens, is limiting requests from")
-		u.Say("this computer for now. Wait %s, or until tomorrow if it says a daily", wait)
-		u.Say("limit was reached (the day changes at midnight UTC), then run the program")
+		u.Say("this computer for now. Wait %s, or until tomorrow if the daily limit was", wait)
+		u.Say("reached (the day changes at midnight UTC), then run the program again with")
+		u.Say("the same folder.")
+	case errors.As(err, &big):
+		u.Say("Koios refused a request as too large. Run the program again later with the")
+		u.Say("same folder; if it happens again, report it.")
+	case errors.As(err, &slow):
+		u.Say("Koios took too long to answer. Wait a few minutes, then run the program")
 		u.Say("again with the same folder.")
 	case koios.IsStop(err):
 		u.Say("Koios refused the request. Run the program again later with the same folder.")
+	case errors.As(err, &he):
+		u.Say("Koios answered with an error (HTTP %d). Wait a few minutes, then run the", he.Status)
+		u.Say("program again with the same folder.")
 	default:
-		u.Say("The scan could not finish: %s", netutil.Clean(err.Error(), 300))
-		u.Say("Run the program again with the same folder to try once more.")
+		u.Say("Koios could not be reached, or its answer could not be used. Check this")
+		u.Say("computer's internet connection, then run the program again with the same folder.")
 	}
-	return err
+	return errScanFailed
 }
 
 // afterScan reads the scan and tells the user what it holds. This is where
@@ -391,8 +429,16 @@ func (t *tokenRun) afterScan() error {
 	if sum.Policies == 1 {
 		policies = "policy"
 	}
-	u.Say("Found %s tokens from %s %s.", thousands(sum.Tokens), thousands(sum.Policies), policies)
-	u.Say("  Tokens with files on IPFS: %s (%s different files)", thousands(sum.WithIPFS), thousands(sum.Files))
+	tokens := "tokens"
+	if sum.Tokens == 1 {
+		tokens = "token"
+	}
+	u.Say("Found %s %s from %s %s.", thousands(sum.Tokens), tokens, thousands(sum.Policies), policies)
+	files := "different files"
+	if sum.Files == 1 {
+		files = "file"
+	}
+	u.Say("  Tokens with files on IPFS: %s (%s %s)", thousands(sum.WithIPFS), thousands(sum.Files), files)
 	if sum.OnChain > 0 {
 		u.Say("  Tokens with a file on the blockchain itself, saved too: %s", thousands(sum.OnChain))
 	}

@@ -88,6 +88,10 @@ type Options struct {
 	// OnCheck, if set, is called for every target the check finishes, beside
 	// the line the check prints.
 	OnCheck func(CheckEvent)
+	// Manifest, if set, is the folder's manifest as the caller already holds
+	// it. The session uses it instead of opening a second copy, so nothing
+	// either writes is overwritten by the other.
+	Manifest *manifest.Manifest
 }
 
 // bref is one reference of one asset.

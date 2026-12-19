@@ -141,7 +141,11 @@ func twoFiles(t *testing.T) *httptest.Server {
 // mode question first: it is answered with 1, the Blockfrost pins.
 func runNew(t *testing.T, opt Options, input string) string {
 	t.Helper()
-	return run(t, opt, "1\n"+input)
+	out := run(t, opt, "1\n"+input)
+	if !strings.Contains(out, "What do you want to back up?") {
+		t.Error("the mode question was not asked")
+	}
+	return out
 }
 
 func run(t *testing.T, opt Options, input string) string {

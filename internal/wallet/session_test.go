@@ -17,6 +17,7 @@ import (
 	"github.com/crypto2099/repinit/internal/backup"
 	"github.com/crypto2099/repinit/internal/fsutil"
 	"github.com/crypto2099/repinit/internal/koios"
+	"github.com/crypto2099/repinit/internal/manifest"
 	"github.com/crypto2099/repinit/internal/testutil"
 )
 
@@ -479,5 +480,39 @@ func TestSummaryCountsTheScan(t *testing.T) {
 	want := TokenSummary{Tokens: 11, Policies: 3, WithIPFS: 8, Files: 2, OnChain: 1, Web: 0, Arweave: 1, RegistryOnly: 1, NoMetadata: 2, Guesses: 1}
 	if got := s.Summary(); got != want {
 		t.Errorf("summary %+v, want %+v", got, want)
+	}
+}
+
+// A caller's manifest is the session's, so what one writes the other sees.
+func TestSessionUsesTheCallersManifest(t *testing.T) {
+	dir := t.TempDir()
+	m, err := manifest.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := OpenSession(Options{Dir: dir, Manifest: m}, io.Discard, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	got, err := s.manifest()
+	if err != nil || got != m {
+		t.Fatalf("the session opened its own copy: %v", err)
+	}
+	m.Update(func(m *manifest.Manifest) error {
+		m.Source = &manifest.Source{Kind: manifest.SourceWallet, Address: stake1}
+		return nil
+	})
+	got.Update(func(m *manifest.Manifest) error { m.Add(&manifest.Pin{CID: "Qm1", State: "wallet"}); return nil })
+	disk, _ := manifest.Open(dir)
+	if disk.Source == nil || len(disk.Pins) != 1 {
+		t.Errorf("one write overwrote the other: %+v, %d pins", disk.Source, len(disk.Pins))
+	}
+}
+
+func TestParseInputDropsInvisibleCharacters(t *testing.T) {
+	in, err := ParseInput(stake1[:10] + "\u200b" + stake1[10:] + "\ufeff")
+	if err != nil || in.Address != stake1 {
+		t.Errorf("%+v, %v", in, err)
 	}
 }

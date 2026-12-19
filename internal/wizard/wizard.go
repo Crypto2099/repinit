@@ -25,6 +25,7 @@ import (
 	"github.com/crypto2099/repinit/internal/manifest"
 	"github.com/crypto2099/repinit/internal/report"
 	"github.com/crypto2099/repinit/internal/restore"
+	"github.com/crypto2099/repinit/internal/wallet"
 )
 
 // Options come from command-line flags. Their zero values mean "ask".
@@ -91,18 +92,18 @@ func Run(ctx context.Context, u *UI, opt Options) error {
 	u.Say("may not be downloadable after that day, and many NFTs' files were pinned")
 	u.Say("there, so whether a token's image stays online depends on who else keeps it.")
 	u.Blank()
-	mode, err := chooseMode(u, opt)
+	mode, def, err := chooseMode(u, opt)
 	if err != nil {
 		return err
 	}
 	if mode != modeBlockfrost {
-		return runTokens(ctx, u, opt, mode)
+		return runTokens(ctx, u, opt, mode, def)
 	}
-	return runBlockfrost(ctx, u, opt)
+	return runBlockfrost(ctx, u, opt, def)
 }
 
 // runBlockfrost backs up the files pinned with Blockfrost's IPFS service.
-func runBlockfrost(ctx context.Context, u *UI, opt Options) error {
+func runBlockfrost(ctx context.Context, u *UI, opt Options, def string) error {
 	u.Say("This program:")
 	u.Say("  1. lists every file you pinned with Blockfrost,")
 	u.Say("  2. saves a checked copy of each one on this computer,")
@@ -113,7 +114,7 @@ func runBlockfrost(ctx context.Context, u *UI, opt Options) error {
 
 	// Step 1: the working folder.
 	u.Heading("Step 1 of 7: where to keep the backup")
-	ch, err := chooseFolder(u, opt, modeBlockfrost)
+	ch, err := chooseFolder(u, opt, modeBlockfrost, def)
 	if err != nil {
 		return err
 	}
@@ -365,10 +366,10 @@ func chooseDir(u *UI, given string) (string, error) {
 // given, and creates it.
 func chooseDirAt(u *UI, given, def string) (string, error) {
 	dir := given
-	if dir != "" && secretShape(dir) != notASecret && !existingHexFolder(dir) {
+	if dir != "" && folderRefused(dir) {
 		// A secret given as the folder would become a folder name, on
 		// screen, on disk and in the log.
-		refuseSecret(u, dir, "a folder", "Run the program again with the folder to use.")
+		refuseFolder(u, dir, "Run the program again with the folder to use.")
 		return "", errors.New("the folder given looks like a secret, so it was not used")
 	}
 	if dir == "" {
@@ -380,7 +381,7 @@ func chooseDirAt(u *UI, given, def string) (string, error) {
 			if err != nil {
 				return "", err
 			}
-			if existingHexFolder(dir) || !refuseSecret(u, dir, "a folder", "Type the folder to keep the backup in,\nor press Enter to use the one shown.") {
+			if !refuseFolder(u, dir, "Type the folder to keep the backup in,\nor press Enter to use the one shown.") {
 				if !syncedFolder(u, resolveDir(dir)) {
 					break
 				}
@@ -471,6 +472,12 @@ func listPins(ctx context.Context, u *UI, m *manifest.Manifest, opt Options, log
 				return nil, inventory.Summary{}, errors.New("no Blockfrost IPFS project ID was entered")
 			}
 			continue
+		}
+		if _, perr := wallet.ParseInput(id); perr == nil {
+			u.Say("That is a wallet address or a policy ID, not a Blockfrost project ID, so it")
+			u.Say("was not sent anywhere. To back up the files of a wallet's or a policy's")
+			u.Say("tokens, run the program again and choose 2 or 3.")
+			return nil, inventory.Summary{}, errors.New("a wallet address or policy ID was entered where the project ID goes")
 		}
 		if !strings.HasPrefix(id, "ipfs") {
 			cardano := false
@@ -926,4 +933,55 @@ func humanBytes(n int64) string {
 		exp++
 	}
 	return fmt.Sprintf("%.1f %cB", float64(n)/float64(div), "kMGTPE"[exp])
+}
+
+// folderRefused reports whether a line typed as a folder is one the program
+// must not make a folder of: one of its secrets, a recovery phrase or key, or
+// a wallet address or policy ID, unless a folder of that name already exists.
+func folderRefused(dir string) bool {
+	if wallet.ScreenSecret(dir) != wallet.ScreenedNothing {
+		return true
+	}
+	if !existingFolder(dir) {
+		if _, err := wallet.ParseInput(strings.Trim(strings.TrimSpace(dir), `"'`)); err == nil {
+			return true
+		}
+	}
+	return secretShape(dir) != notASecret && !existingHexFolder(dir)
+}
+
+// existingFolder reports whether dir names a folder that already exists.
+func existingFolder(dir string) bool {
+	fi, err := os.Stat(resolveDir(strings.TrimSpace(dir)))
+	return err == nil && fi.IsDir()
+}
+
+// refuseFolder says why a line cannot be a folder, in words that never repeat
+// it, and reports whether it did.
+func refuseFolder(u *UI, dir, then string) bool {
+	switch wallet.ScreenSecret(dir) {
+	case wallet.ScreenedPhrase:
+		u.Say("That looks like a recovery phrase, not a folder, so it was not used or saved.")
+		u.Say("This program never needs a recovery phrase or any key. %s", then)
+		return true
+	case wallet.ScreenedPrivateKey, wallet.ScreenedPublicKey:
+		u.Say("That looks like a key, not a folder, so it was not used or saved.")
+		u.Say("This program never needs a recovery phrase or any key. %s", then)
+		return true
+	}
+	if existingHexFolder(dir) {
+		return false
+	}
+	if !existingFolder(dir) {
+		if in, err := wallet.ParseInput(strings.Trim(strings.TrimSpace(dir), `"'`)); err == nil {
+			what := "wallet address"
+			if in.Kind == wallet.InputPolicy {
+				what = "policy ID"
+			}
+			u.Say("That looks like a %s, not a folder. It is asked for in the next step.", what)
+			u.Say("%s", then)
+			return true
+		}
+	}
+	return refuseSecret(u, dir, "a folder", then)
 }

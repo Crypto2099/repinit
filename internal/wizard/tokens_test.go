@@ -170,7 +170,7 @@ func TestPolicyModeScansAPolicy(t *testing.T) {
 	f := testutil.NewWallet(t)
 	dir := t.TempDir()
 	out := run(t, tokenOptions(t, dir, f), "3\n"+strings.ToUpper(testutil.PolA)+"\ny\n")
-	for _, want := range []string{"Policy: " + testutil.PolA + ".", "The policy ID is sent to Koios", "never the policy ID", "Found 3 tokens from 1 policy."} {
+	for _, want := range []string{"Policy: " + testutil.PolA + ".", "The policy ID is sent to Koios", "Found 3 tokens from 1 policy."} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
 		}

@@ -418,6 +418,9 @@ func (s *Session) Select(ctx context.Context, ch Choices) (Selection, error) {
 }
 
 func (s *Session) manifest() (*manifest.Manifest, error) {
+	if s.m == nil && s.o.Manifest != nil {
+		s.m = s.o.Manifest
+	}
 	if s.m == nil {
 		m, err := manifest.Open(s.o.Dir)
 		if err != nil {

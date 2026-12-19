@@ -87,7 +87,7 @@ func TestModeQuestionAsksAgainAndNeverEchoes(t *testing.T) {
 	setHome(t)
 	var out strings.Builder
 	u := NewTestUI(strings.NewReader("seven\n7\n\n"), &out)
-	mode, err := chooseMode(u, Options{})
+	mode, _, err := chooseMode(u, Options{})
 	if err != nil || mode != modeBlockfrost {
 		t.Fatalf("mode %d, %v", mode, err)
 	}
@@ -99,7 +99,7 @@ func TestModeQuestionAsksAgainAndNeverEchoes(t *testing.T) {
 	}
 	for _, in := range []string{"2\n", "3\n"} {
 		want := map[string]runMode{"2\n": modeWallet, "3\n": modePolicy}[in]
-		if got, err := chooseMode(NewTestUI(strings.NewReader(in), &out), Options{}); err != nil || got != want {
+		if got, _, err := chooseMode(NewTestUI(strings.NewReader(in), &out), Options{}); err != nil || got != want {
 			t.Errorf("%q: %d, %v", in, got, err)
 		}
 	}
@@ -111,7 +111,7 @@ func TestModeDefaultFollowsTheDefaultFolderThatHoldsABackup(t *testing.T) {
 	home := setHome(t)
 	ask := func() (runMode, string) {
 		var out strings.Builder
-		mode, err := chooseMode(NewTestUI(strings.NewReader("\n"), &out), Options{})
+		mode, _, err := chooseMode(NewTestUI(strings.NewReader("\n"), &out), Options{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -154,13 +154,13 @@ func TestFolderGivenWithDirAnswersTheModeQuestion(t *testing.T) {
 		dir := t.TempDir()
 		openManifest(t, dir).Update(func(m *manifest.Manifest) error { m.Source = c.src; return nil })
 		var out strings.Builder
-		mode, err := chooseMode(NewTestUI(strings.NewReader(""), &out), Options{Dir: dir})
+		mode, _, err := chooseMode(NewTestUI(strings.NewReader(""), &out), Options{Dir: dir})
 		if err != nil || mode != c.want || !strings.Contains(out.String(), c.say) || strings.Contains(out.String(), "Choose 1") {
 			t.Errorf("%v: mode %d, %v\n%s", c.src.Kind, mode, err, out.String())
 		}
 	}
 	var out strings.Builder
-	mode, err := chooseMode(NewTestUI(strings.NewReader("3\n"), &out), Options{Dir: t.TempDir()})
+	mode, _, err := chooseMode(NewTestUI(strings.NewReader("3\n"), &out), Options{Dir: t.TempDir()})
 	if err != nil || mode != modePolicy || !strings.Contains(out.String(), "Choose 1, 2 or 3") {
 		t.Errorf("a new folder: mode %d, %v", mode, err)
 	}

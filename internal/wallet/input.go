@@ -3,6 +3,7 @@ package wallet
 import (
 	"errors"
 	"strings"
+	"unicode"
 )
 
 // InputKind says what a pasted line named.
@@ -88,7 +89,14 @@ func (e *InputError) Error() string { return e.Message }
 // refusal saying what to paste instead; so does anything else that is not
 // an address.
 func ParseInput(line string) (Input, error) {
-	s := strings.TrimSpace(line)
+	// Pages sometimes put invisible format characters into long strings so
+	// they wrap; they are not part of the address.
+	s := strings.TrimSpace(strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, line))
 	low := strings.ToLower(s)
 	switch {
 	case len(low) == 56 && isHex(low):
