@@ -8,7 +8,7 @@ package wizard
 // arrive one prompt at a time.
 //
 // How the rest is discarded depends on the system, see readSecretLine in
-// secretline_linux.go, secretline_windows.go and secretline_other.go. If the
+// secretline_unix.go (Linux and macOS), secretline_windows.go and secretline_other.go. If the
 // terminal calls fail, the line is read as Secret reads it. Off a terminal
 // (a pipe, a test) one plain line is read and nothing is discarded.
 func (u *UI) SecretLine(prompt string) (string, error) {

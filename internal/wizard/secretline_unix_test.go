@@ -1,9 +1,8 @@
-//go:build linux
+//go:build linux || darwin
 
 package wizard
 
 import (
-	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -12,30 +11,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// openPty returns the master and slave ends of a new pseudo-terminal, or
-// skips the test when the system has none.
-func openPty(t *testing.T) (master, slave *os.File) {
-	t.Helper()
-	m, err := os.OpenFile("/dev/ptmx", os.O_RDWR|unix.O_NOCTTY, 0)
-	if err != nil {
-		t.Skipf("no /dev/ptmx: %v", err)
-	}
-	t.Cleanup(func() { m.Close() })
-	if err := unix.IoctlSetPointerInt(int(m.Fd()), unix.TIOCSPTLCK, 0); err != nil {
-		t.Skipf("unlockpt: %v", err)
-	}
-	n, err := unix.IoctlGetInt(int(m.Fd()), unix.TIOCGPTN)
-	if err != nil {
-		t.Skipf("ptsname: %v", err)
-	}
-	s, err := os.OpenFile(fmt.Sprintf("/dev/pts/%d", n), os.O_RDWR|unix.O_NOCTTY, 0)
-	if err != nil {
-		t.Skipf("open slave: %v", err)
-	}
-	t.Cleanup(func() { s.Close() })
-	return m, s
-}
-
 // shown returns what the master side has to read so far, waiting quietly
 // for anything the terminal echoed.
 func shown(t *testing.T, m *os.File) string {
@@ -43,9 +18,7 @@ func shown(t *testing.T, m *os.File) string {
 	var sb strings.Builder
 	buf := make([]byte, 4096)
 	for {
-		fds := []unix.PollFd{{Fd: int32(m.Fd()), Events: unix.POLLIN}}
-		n, _ := unix.Poll(fds, 200)
-		if n <= 0 {
+		if !readable(int(m.Fd()), 200*time.Millisecond) {
 			return sb.String()
 		}
 		got, err := unix.Read(int(m.Fd()), buf)
@@ -56,11 +29,18 @@ func shown(t *testing.T, m *os.File) string {
 	}
 }
 
+// readable reports whether fd has something to read within d.
+func readable(fd int, d time.Duration) bool {
+	var set unix.FdSet
+	set.Set(fd)
+	tv := unix.NsecToTimeval(int64(d))
+	n, _ := unix.Select(fd+1, &set, nil, nil, &tv)
+	return n > 0
+}
+
 func pending(t *testing.T, fd int) bool {
 	t.Helper()
-	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
-	n, _ := unix.Poll(fds, 100)
-	return n > 0
+	return readable(fd, 100*time.Millisecond)
 }
 
 // A multi-line paste, the rest of which arrives late, gives the first
@@ -68,7 +48,7 @@ func pending(t *testing.T, fd int) bool {
 func TestReadSecretLineOnAPtyDiscardsTheRestOfAPaste(t *testing.T) {
 	m, s := openPty(t)
 	fd := int(s.Fd())
-	before, err := unix.IoctlGetTermios(fd, unix.TCGETS)
+	before, err := unix.IoctlGetTermios(fd, ioctlGetTermios)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +83,7 @@ func TestReadSecretLineOnAPtyDiscardsTheRestOfAPaste(t *testing.T) {
 	if pending(t, fd) {
 		t.Error("input was left queued for the next question")
 	}
-	after, _ := unix.IoctlGetTermios(fd, unix.TCGETS)
+	after, _ := unix.IoctlGetTermios(fd, ioctlGetTermios)
 	if after.Lflag != before.Lflag || after.Iflag != before.Iflag {
 		t.Errorf("settings not restored: lflag %#x -> %#x", before.Lflag, after.Lflag)
 	}
@@ -160,5 +140,39 @@ func TestReadSecretLineOnAPipeFallsBack(t *testing.T) {
 	defer w.Close()
 	if _, err := readSecretLine(int(r.Fd())); err == nil {
 		t.Error("expected an error on a pipe")
+	}
+}
+
+// A phrase copied without its final line break leaves a partial line in the
+// terminal's queue, which no wait for readable input can see: only the
+// flush removes it. The line typed next must arrive alone.
+func TestReadSecretLineOnAPtyFlushesAPasteWithNoFinalNewline(t *testing.T) {
+	m, s := openPty(t)
+	fd := int(s.Fd())
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		m.WriteString("addr1first\rword2\rword3")
+	}()
+	b, err := readSecretLine(fd)
+	if err != nil || string(b) != "addr1first" {
+		t.Fatalf("got %q, %v", b, err)
+	}
+	m.WriteString("typed\r")
+	next, err := readSecretLine(fd)
+	if err != nil || string(next) != "typed" {
+		t.Fatalf("the next line arrived as %q, %v; the partial last line was not flushed", next, err)
+	}
+}
+
+// ^H and DEL remove the byte before them, as term.ReadPassword does for ^H.
+func TestReadSecretLineBackspace(t *testing.T) {
+	m, s := openPty(t)
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		m.WriteString("abcZ\bd\r")
+	}()
+	b, err := readSecretLine(int(s.Fd()))
+	if err != nil || string(b) != "abcd" {
+		t.Fatalf("got %q, %v", b, err)
 	}
 }

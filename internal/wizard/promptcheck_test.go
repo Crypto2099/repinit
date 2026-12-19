@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-var policyShape = regexp.MustCompile(`^[0-9a-fA-F]{56}$`)
+var promptCheckPolicy = regexp.MustCompile(`^[0-9a-fA-F]{56}$`)
 
 // TestPromptCheck is not a test. It is the program that the pseudo-terminal
 // check on Linux and the user's check on Windows run on a real console: set
@@ -31,7 +31,7 @@ func TestPromptCheck(t *testing.T) {
 				u.Say("RESULT read error")
 				return
 			}
-			if !(strings.HasPrefix(s, "addr1") || strings.HasPrefix(s, "stake1") || policyShape.MatchString(s)) || strings.ContainsAny(s, " \t") {
+			if !(strings.HasPrefix(s, "addr1") || strings.HasPrefix(s, "stake1") || promptCheckPolicy.MatchString(s)) || strings.ContainsAny(s, " \t") {
 				u.Say("RESULT refused (try %d): that is not an address or a policy ID", try)
 				continue
 			}
