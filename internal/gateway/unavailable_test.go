@@ -5,7 +5,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -46,8 +48,6 @@ func TestIsUnavailableByWhereTheRequestEnded(t *testing.T) {
 		t.Cleanup(s.Close)
 		return s.URL
 	}
-	closed := httptest.NewServer(http.NotFoundHandler())
-	closed.Close()
 	// A TCP listener that accepts and never speaks TLS.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -70,6 +70,10 @@ func TestIsUnavailableByWhereTheRequestEnded(t *testing.T) {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
+	// A refused connection, given by the dialer rather than by a closed
+	// port: a port closed here can be taken at once by a listener in this
+	// or another test process, which then answers in its place.
+	refused := &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
 	for _, tc := range []struct {
 		name string
 		base string
@@ -81,7 +85,7 @@ func TestIsUnavailableByWhereTheRequestEnded(t *testing.T) {
 		{"DNS timeout", "http://example.invalid", &http.Transport{DialContext: dialer(&net.DNSError{IsTimeout: true, Err: "timeout"})}, time.Minute, true},
 		{"dial timeout", "http://127.0.0.1:9", &http.Transport{DialContext: dialer(timeoutErr{})}, time.Minute, true},
 		{"idle timer before any connection", "http://127.0.0.1:9", &http.Transport{DialContext: hang}, 100 * time.Millisecond, true},
-		{"connection refused", closed.URL, &http.Transport{}, time.Minute, true},
+		{"connection refused", "http://127.0.0.1:9", &http.Transport{DialContext: dialer(refused)}, time.Minute, true},
 		{"server error", status(502), nil, time.Minute, true},
 		{"gateway timeout", status(504), nil, time.Minute, false},
 		{"not found", status(404), nil, time.Minute, false},
