@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/ipfs/go-cid"
+	mh "github.com/multiformats/go-multihash"
 
 	"github.com/crypto2099/repinit/internal/carfile"
 	"github.com/crypto2099/repinit/internal/fsutil"
@@ -617,12 +618,15 @@ func readGiven(path string) (map[string]int, error) {
 	return out, sc.Err()
 }
 
-// localSource gives the backup stage a CID whose whole DAG the check
-// already kept under blocks/, as a single-block file's is.
+// localSource gives the backup stage a CID whose DAG the check kept under
+// blocks/, whole as a single-block file's is, or in part: the check keeps
+// only the root block of a larger file.
 type localSource struct{ dir string }
 
 func (localSource) Name() string    { return "blocks kept by the check" }
 func (localSource) Networked() bool { return false }
+
+var errNotAllKept = errors.New("the check did not keep every block")
 
 func (l localSource) Fetch(ctx context.Context, c cid.Cid, tmpDir string, limit int64) (*carfile.Store, string, error) {
 	s, err := carfile.NewSpool(tmpDir)
@@ -630,14 +634,49 @@ func (l localSource) Fetch(ctx context.Context, c cid.Cid, tmpDir string, limit 
 		return nil, "", err
 	}
 	s.SetLimit(limit)
-	_, err = carfile.Walk(c, blockDir(l.dir), func(id cid.Cid, data []byte) error { return s.Put(id, data) })
-	if err != nil {
+	if err := l.Fill(ctx, c, s); err != nil {
 		s.Close()
-		return nil, "", errors.New("the check did not keep every block")
+		return nil, "", err
 	}
 	return s, "", nil
 }
 
-type blockDir string
-
-func (d blockDir) Get(c cid.Cid) ([]byte, error) { return readBlock(string(d), c) }
+// Fill copies into st the blocks of the DAG under c that blocks/ holds,
+// without a request, and returns an error when some are missing. A block
+// that is not there, or does not verify, ends only its own branch, so the
+// blocks held below it are still copied.
+func (l localSource) Fill(ctx context.Context, c cid.Cid, st *carfile.Store) error {
+	seen := map[string]bool{}
+	stack := []cid.Cid{c}
+	complete := true
+	for len(stack) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		id := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if id.Prefix().MhType == mh.IDENTITY || seen[id.KeyString()] {
+			continue
+		}
+		seen[id.KeyString()] = true
+		data, err := readBlock(l.dir, id)
+		if err != nil {
+			complete = false
+			continue
+		}
+		if err := st.Put(id, data); err != nil {
+			return err
+		}
+		links, err := carfile.Links(id, data)
+		if err != nil {
+			return err
+		}
+		for i := len(links) - 1; i >= 0; i-- {
+			stack = append(stack, links[i])
+		}
+	}
+	if !complete {
+		return errNotAllKept
+	}
+	return nil
+}
