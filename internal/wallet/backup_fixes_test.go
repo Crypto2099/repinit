@@ -56,7 +56,7 @@ func TestNamesNeverShareContent(t *testing.T) {
 			ipfsRef("image", y, "", "image/png"),
 		}},
 	}
-	gw, rt, _ := newFakeNet(t, dag, nil)
+	gw, rt, _ := testutil.NewFakeIPFS(t, dag, nil)
 	dir := filepath.Join(t.TempDir(), "work")
 	out, code := runBk(t, dir, "-in", writeScan(t, recs), "-gateways", gw, "-router", rt)
 	if code != 0 {
@@ -87,7 +87,7 @@ func TestEarlierFilesAreKeptOnlyWhenTheyMatch(t *testing.T) {
 	pngX, pngY := pngBytes(13, 500), pngBytes(14, 500)
 	x := testutil.ImportFile(t, dag, pngX, testutil.KuboDefault)
 	y := testutil.ImportFile(t, dag, pngY, testutil.KuboDefault)
-	gw, rt, _ := newFakeNet(t, dag, nil)
+	gw, rt, _ := testutil.NewFakeIPFS(t, dag, nil)
 	dir := filepath.Join(t.TempDir(), "work")
 	scan := func(c, d cid.Cid) string {
 		return writeScan(t, []record{
@@ -194,7 +194,7 @@ func TestADiskErrorStopsTheCheck(t *testing.T) {
 	noPace(t)
 	dag := testutil.NewMemDAG()
 	c := testutil.ImportFile(t, dag, pngBytes(31, 500), testutil.KuboDefault)
-	gw, rt, _ := newFakeNet(t, dag, nil)
+	gw, rt, _ := testutil.NewFakeIPFS(t, dag, nil)
 	in := writeScan(t, []record{{Fingerprint: fp(1), FingerprintMatches: true, PolicyID: "p", AssetName: "01", References: []refRecord{ipfsRef("image", c, "", "image/png")}}})
 	dir := filepath.Join(t.TempDir(), "work")
 	os.MkdirAll(dir, 0o755)
@@ -217,7 +217,7 @@ func TestCheckOnlyDoesNotSayBackupFailed(t *testing.T) {
 	noPace(t)
 	dag := testutil.NewMemDAG()
 	c := testutil.ImportFile(t, dag, pngBytes(41, 500), testutil.KuboDefault)
-	gw, rt, _ := newFakeNet(t, dag, nil)
+	gw, rt, _ := testutil.NewFakeIPFS(t, dag, nil)
 	in := writeScan(t, []record{{Fingerprint: fp(1), FingerprintMatches: true, PolicyID: "p", AssetName: "01", References: []refRecord{ipfsRef("image", c, "", "image/png")}}})
 	dir := filepath.Join(t.TempDir(), "work")
 	if out, code := runBk(t, dir, "-in", in, "-gateways", gw, "-router", rt, "-check-only"); code != 0 {

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/crypto2099/repinit/internal/koios"
+	"github.com/crypto2099/repinit/internal/testutil"
 )
 
 func TestRouteSortsAddresses(t *testing.T) {
@@ -31,7 +32,7 @@ func TestRouteSortsAddresses(t *testing.T) {
 // A session's scan keeps scan.jsonl and scan.txt, and no address is in
 // scan.txt: the addresses are shown by the caller, not by the scan.
 func TestSessionScanKeepsFilesWithoutAddresses(t *testing.T) {
-	f := newWallet(t)
+	f := testutil.NewWallet(t)
 	srv := httptest.NewServer(f)
 	defer srv.Close()
 	dir := t.TempDir()

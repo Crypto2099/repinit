@@ -5,19 +5,16 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
 	"testing"
 
-	"github.com/ipfs/go-cid"
-
 	"github.com/crypto2099/repinit/internal/bech32"
+	"github.com/crypto2099/repinit/internal/testutil"
 	"github.com/crypto2099/repinit/internal/tokenmeta"
 )
 
@@ -29,8 +26,8 @@ const (
 	base2  = "addr1yx2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzerkr0vd4msrxnuwnccdxlhdjar77j6lg0wypcc9uar5d2shs2z78ve"
 	ptr4   = "addr1gx2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzer5pnz75xxcrzqf96k"
 	ptr5   = "addr128phkx6acpnf78fuvxn0mkew3l0fd058hzquvz7w36x4gtupnz75xxcrtw79hu"
-	enter  = "addr1vx2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzers66hrl8"
-	stake1 = "stake1uyehkck0lajq8gr28t9uxnuvgcqrc6070x3k9r8048z8y5gh6ffgw"
+	enter  = testutil.Enter
+	stake1 = testutil.Stake1
 	stake2 = "stake178phkx6acpnf78fuvxn0mkew3l0fd058hzquvz7w36x4gtcccycj5"
 )
 
@@ -182,175 +179,24 @@ func leaked(out, w string) bool {
 }
 
 const (
-	cidV0 = "QmbQDvKJeo2NgGcGdnUiUFibTzuKNK5Uij7jzmK8ZccmWp"
-	cidV1 = "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"
+	cidV0 = testutil.CidV0
+	cidV1 = testutil.CidV1
 )
 
 var (
-	polA = strings.Repeat("a1", 28)
-	polB = strings.Repeat("b2", 28)
-	polC = strings.Repeat("c3", 28)
+	polA = testutil.PolA
+	polB = testutil.PolB
+	polC = testutil.PolC
 )
 
-func hx(s string) string { return hex.EncodeToString([]byte(s)) }
+func hx(s string) string { return testutil.Hx(s) }
 
-func pb(s string) string { return `{"bytes":"` + hx(s) + `"}` }
-
-// fakeKoios serves one wallet's assets.
-type fakeKoios struct {
-	mu       sync.Mutex
-	paths    []string
-	queries  []string
-	bodies   []string
-	auth     []string
-	holdings []map[string]string
-	atAddr   []map[string]string
-	infos    []map[string]any
-	// history holds each asset's mint history, by asset name in hex.
-	history map[string]string
-	// deep is an asset name (hex) whose asset_info row the fake nests
-	// deeper than Go's JSON decoder accepts.
-	deep string
-}
-
-func (f *fakeKoios) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	body, _ := io.ReadAll(r.Body)
-	f.mu.Lock()
-	f.paths = append(f.paths, r.URL.Path)
-	f.queries = append(f.queries, r.URL.RawQuery)
-	f.bodies = append(f.bodies, string(body))
-	f.auth = append(f.auth, r.Header.Get("Authorization"))
-	f.mu.Unlock()
-	switch r.URL.Path {
-	case "/account_assets", "/address_assets":
-		if r.URL.Query().Get("offset") != "0" {
-			fmt.Fprint(w, "[]")
-			return
-		}
-		if r.URL.Path == "/address_assets" {
-			json.NewEncoder(w).Encode(f.atAddr)
-			return
-		}
-		json.NewEncoder(w).Encode(f.holdings)
-	case "/asset_info":
-		var req struct {
-			List [][]string `json:"_asset_list"`
-		}
-		json.Unmarshal(body, &req)
-		var out []map[string]any
-		deep := false
-		for _, a := range req.List {
-			for _, in := range f.infos {
-				if in["policy_id"] == a[0] && in["asset_name"] == a[1] {
-					out = append(out, in)
-				}
-			}
-			deep = deep || a[1] == f.deep
-		}
-		b, _ := json.Marshal(out)
-		if deep {
-			// One row nested 10,001 levels: the whole answer is refused by
-			// the decoder.
-			n := strings.Repeat("[", 10001) + strings.Repeat("]", 10001)
-			b = append(append([]byte(`[{"x":`), n...), []byte(`}]`)...)
-		}
-		w.Write(b)
-	case "/asset_history":
-		h, ok := f.history[r.URL.Query().Get("_asset_name")]
-		if !ok {
-			h = `[]`
-		}
-		fmt.Fprint(w, h)
-	default:
-		w.WriteHeader(http.StatusNotFound)
-	}
-}
-
-func holding(policy, nameHex string) map[string]string {
-	p, _ := hex.DecodeString(policy)
-	n, _ := hex.DecodeString(nameHex)
-	return map[string]string{"stake_address": stake1, "policy_id": policy, "asset_name": nameHex, "fingerprint": tokenmeta.Fingerprint(p, n), "quantity": "1"}
-}
+func holding(policy, nameHex string) map[string]string { return testutil.Holding(policy, nameHex) }
 
 // v1Of is the CIDv1 form of a CIDv0: the same codec and multihash.
-func v1Of(t *testing.T, v0 string) string {
-	c, err := cid.Decode(v0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return cid.NewCidV1(c.Type(), c.Hash()).String()
-}
+func v1Of(t *testing.T, v0 string) string { return testutil.V1Of(t, v0) }
 
-func newWallet(t *testing.T) *fakeKoios {
-	f := &fakeKoios{}
-	n222 := hex.EncodeToString(append(tokenmeta.LabelPrefix(222), "N1"...))
-	n333 := hex.EncodeToString(append(tokenmeta.LabelPrefix(333), "FT"...))
-	hexy := "ff01"
-	f.holdings = []map[string]string{
-		holding(polA, hx("Bud1")),
-		holding(polA, hx("Again")),
-		holding(polB, hx("Two")),
-		holding(polC, n222),
-		holding(polC, n333),
-		holding(polC, hx("Gone")),
-		holding(polB, hx("Odd")),
-		holding(polB, hx("Sub")),
-		holding(polB, hexy),
-		holding(polA, hx("Old")),
-		holding(polC, hx("Deep")),
-	}
-	// The same asset held at another address is counted once.
-	dup := holding(polA, hx("Bud1"))
-	delete(dup, "stake_address")
-	dup["address"] = enter
-	dup["quantity"] = "2"
-	f.atAddr = []map[string]string{dup}
-	f.holdings[6]["fingerprint"] = "asset1wrong"
-
-	datum222 := `{"constructor": 0, "fields": [{"map": [{"k": ` + pb("721") + `, "v": {"map": [{"k": {"bytes": "` + polC + `"}, "v": {"map": [{"k": ` + pb("N1") + `, "v": {"map": [{"k": ` + pb("name") + `, "v": ` + pb("Nested One") + `}, {"k": ` + pb("image") + `, "v": {"list": [` + pb("ipfs://") + `, ` + pb(cidV1) + `]}}]}}]}}]}}]}, {"int": 4}]}`
-	datum333 := `{"constructor": 0, "fields": [{"map": [{"k": ` + pb("name") + `, "v": ` + pb("Fun") + `}, {"k": ` + pb("logo") + `, "v": ` + pb("ipfs://"+cidV0) + `}]}, {"int": 1}, {"map": [{"k": ` + pb("standard_image") + `, "v": ` + pb("ipfs://"+cidV1) + `}, {"k": ` + pb("portal") + `, "v": {"bytes": ""}}]}]}`
-	raw := func(s string) json.RawMessage { return json.RawMessage(s) }
-	info := func(h map[string]string, mints int, meta string, more ...any) map[string]any {
-		m := map[string]any{"policy_id": h["policy_id"], "asset_name": h["asset_name"], "fingerprint": h["fingerprint"], "mint_cnt": mints, "minting_tx_hash": "tx-" + h["asset_name"], "minting_tx_metadata": nil}
-		if meta != "" {
-			m["minting_tx_metadata"] = raw(meta)
-		}
-		for i := 0; i+1 < len(more); i += 2 {
-			m[more[i].(string)] = more[i+1]
-		}
-		return m
-	}
-	hs := f.holdings
-	f.infos = []map[string]any{
-		info(hs[0], 1, `{"721": {"`+polA+`": {"Bud1": {"name": "Bud \u001b[31mOne", "image": "ipfs://`+cidV0+`", "files": [{"src": "https://ipfs.io/ipfs/`+cidV1+`", "mediaType": "video/mp4", "name": "clip"}, {"src": "data:image/png;base64,AAAA", "mediaType": "image/png"}]}}}}`),
-		info(hs[1], 2, `{"674": {"msg": "later"}}`),
-		info(hs[2], 1, `{"721": {"version": 2, "0x`+polB+`": {"0x`+hx("Two")+`": {"name": "Two", "image": "ar://abc", "extra": {"deep": ["ipfs://", "`+cidV0+`"]}}}}}`),
-		info(hs[3], 1, `{"721": {"nonce": "x"}}`, "cip68_metadata", raw(`{"222": `+datum222+`}`)),
-		info(hs[4], 1, "", "cip68_metadata", raw(`{"333": `+datum333+`}`)),
-		info(hs[6], 1, "", "fingerprint", "asset1wrong", "registry_name", "Odd Coin"),
-		info(hs[7], 1, `{"721": {"`+polB+`": {"Sub": {"name": "Sub\u202eXYZ\u200b", "image": "https://`+v1Of(t, cidV0)+`.ipfs.nftstorage.link/", "files": [{"src": ["ipfs://`+cidV1+`", "ipfs://`+cidV0+`"], "mediaType": "image/png"}]}}}}`),
-		info(hs[8], 1, `{"721": {"version": 2, "0x`+polB+`": {"`+hexy+`": {"name": "Hexy", "image": "ipfs://`+cidV0+`"}}}}`),
-		info(hs[9], 3, `{"674": {"msg": "later"}}`),
-		info(hs[10], 1, `{}`),
-	}
-	f.history = map[string]string{
-		hx("Again"): fmt.Sprintf(`[{"minting_txs": [
-			{"tx_hash": "t3", "quantity": "1", "metadata": [{"key": "674", "json": {"msg": "later"}}]},
-			{"tx_hash": "t2", "quantity": "-1", "metadata": [{"key": "721", "json": {"%[1]s": {"Again": {"name": "burned", "image": "ipfs://%[2]s"}}}}]},
-			{"tx_hash": "t1", "quantity": "1", "metadata": [{"key": "721", "json": {"%[1]s": {"Again": {"name": "first", "image": "ipfs://%[3]s/1.png"}}}}]}
-		]}]`, polA, cidV1, cidV0),
-		// The latest mint with label 721 names another asset only; an
-		// earlier one names this one.
-		hx("Old"): fmt.Sprintf(`[{"minting_txs": [
-			{"tx_hash": "o3", "block_time": 30, "quantity": "1", "metadata": [{"key": "674", "json": {"msg": "later"}}]},
-			{"tx_hash": "o1", "block_time": 10, "quantity": "1", "metadata": [{"key": "721", "json": {"%[1]s": {"Old": {"name": "old", "image": "ipfs://%[2]s"}}}}]},
-			{"tx_hash": "o2", "block_time": 20, "quantity": "1", "metadata": [{"key": "721", "json": {"%[1]s": {"Other": {"name": "other"}}}}]}
-		]}]`, polA, cidV1),
-	}
-	return f
-}
-
-func runWallet(t *testing.T, f *fakeKoios, stdin string, args ...string) (string, int) {
+func runWallet(t *testing.T, f *testutil.FakeKoios, stdin string, args ...string) (string, int) {
 	t.Helper()
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
@@ -363,8 +209,8 @@ func runWallet(t *testing.T, f *fakeKoios, stdin string, args ...string) (string
 
 func TestWalletScan(t *testing.T) {
 	dir := t.TempDir()
-	f := newWallet(t)
-	f.deep = hx("Deep")
+	f := testutil.NewWallet(t)
+	f.Deep = hx("Deep")
 	jsonl, raw, sum := filepath.Join(dir, "scan.jsonl"), filepath.Join(dir, "raw.jsonl"), filepath.Join(dir, "summary.txt")
 	out, code := runWallet(t, f, stake1+"\n"+enter+", "+stake1+"\n", "-out", jsonl, "-raw", raw, "-summary", sum)
 	if code != 0 {
@@ -422,23 +268,23 @@ func TestWalletScan(t *testing.T) {
 	// The addresses went in request bodies to the two listing endpoints
 	// only; no query string carried one.
 	var sawStake, sawEnter bool
-	for i, p := range f.paths {
-		if strings.Contains(f.queries[i], "stake1") || strings.Contains(f.queries[i], "addr1") {
+	for i, p := range f.Paths {
+		if strings.Contains(f.Queries[i], "stake1") || strings.Contains(f.Queries[i], "addr1") {
 			t.Errorf("an address was in the query of %s", p)
 		}
 		switch p {
 		case "/account_assets":
-			sawStake = strings.Count(f.bodies[i], stake1) == 1
+			sawStake = strings.Count(f.Bodies[i], stake1) == 1
 		case "/address_assets":
-			sawEnter = strings.Contains(f.bodies[i], enter)
+			sawEnter = strings.Contains(f.Bodies[i], enter)
 		default:
-			if strings.Contains(f.bodies[i], "stake1") || strings.Contains(f.bodies[i], "addr1") {
+			if strings.Contains(f.Bodies[i], "stake1") || strings.Contains(f.Bodies[i], "addr1") {
 				t.Errorf("an address was sent to %s", p)
 			}
 		}
 	}
 	if !sawStake || !sawEnter {
-		t.Errorf("requests %v", f.paths)
+		t.Errorf("requests %v", f.Paths)
 	}
 
 	b, err := os.ReadFile(jsonl)
@@ -557,13 +403,13 @@ func readLines(t *testing.T, path string) []string {
 // A base address whose stake address is also given is covered by it, so it
 // is not sent.
 func TestBaseAddressCoveredByStake(t *testing.T) {
-	f := newWallet(t)
+	f := testutil.NewWallet(t)
 	out, code := runWallet(t, f, "", base1, stake1)
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, out)
 	}
-	for i, p := range f.paths {
-		if p == "/address_assets" || strings.Contains(f.bodies[i], base1) {
+	for i, p := range f.Paths {
+		if p == "/address_assets" || strings.Contains(f.Bodies[i], base1) {
 			t.Errorf("the base address was sent to %s", p)
 		}
 	}
@@ -579,21 +425,21 @@ func TestBaseAddressScansWholeWallet(t *testing.T) {
 	// base1 and script1 share the stake key of stake1 (CIP-19 §Test Vectors,
 	// type-00 and type-01); base2 has the script stake part of stake2.
 	const script1 = "addr1z8phkx6acpnf78fuvxn0mkew3l0fd058hzquvz7w36x4gten0d3vllmyqwsx5wktcd8cc3sq835lu7drv2xwl2wywfgs9yc0hh"
-	f := newWallet(t)
+	f := testutil.NewWallet(t)
 	out, code := runWallet(t, f, "", base1, script1, base2, enter)
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, out)
 	}
 	var account, atAddress string
-	for i, p := range f.paths {
+	for i, p := range f.Paths {
 		switch p {
 		case "/account_assets":
-			account += f.bodies[i]
+			account += f.Bodies[i]
 		case "/address_assets":
-			atAddress += f.bodies[i]
+			atAddress += f.Bodies[i]
 		}
 		for _, a := range []string{base1, script1, base2} {
-			if strings.Contains(f.bodies[i], a) {
+			if strings.Contains(f.Bodies[i], a) {
 				t.Errorf("a payment address of a wallet was sent to %s", p)
 			}
 		}
@@ -636,11 +482,11 @@ func TestSharedAssetForm(t *testing.T) {
 				"attributes": {"print": "ipfs://` + cidV1 + `/print.pdf"}},
 			"tokens": {"Knit001": "Knit #001", "Knit002": "Knit #002"}}}`
 	}
-	f := &fakeKoios{}
-	f.holdings = []map[string]string{holding(polA, hx("Knit001")), holding(polA, hx("KNIT003")), holding(polB, hx("Knit001"))}
-	for i, h := range f.holdings {
+	f := &testutil.FakeKoios{}
+	f.Holdings = []map[string]string{holding(polA, hx("Knit001")), holding(polA, hx("KNIT003")), holding(polB, hx("Knit001"))}
+	for i, h := range f.Holdings {
 		// The third asset's transaction carries the form for another policy.
-		f.infos = append(f.infos, map[string]any{"policy_id": h["policy_id"], "asset_name": h["asset_name"], "fingerprint": h["fingerprint"],
+		f.Infos = append(f.Infos, map[string]any{"policy_id": h["policy_id"], "asset_name": h["asset_name"], "fingerprint": h["fingerprint"],
 			"mint_cnt": 1, "minting_tx_hash": fmt.Sprint("tx", i), "minting_tx_metadata": json.RawMessage(shared(polA))})
 	}
 	jsonl := filepath.Join(t.TempDir(), "scan.jsonl")
@@ -696,8 +542,8 @@ func TestOtherLabelForm(t *testing.T) {
 	entry := func(name, cid string) string {
 		return `{"` + polA + `": {"` + name + `": {"id": 76, "name": "Awaken", "image": "ipfs://ipfs/` + cid + `"}}}`
 	}
-	f := &fakeKoios{}
-	f.holdings = []map[string]string{holding(polA, hx("Mint76")), holding(polA, hx("Mint77")), holding(polB, hx("Mint76"))}
+	f := &testutil.FakeKoios{}
+	f.Holdings = []map[string]string{holding(polA, hx("Mint76")), holding(polA, hx("Mint77")), holding(polB, hx("Mint76"))}
 	metas := []string{
 		`{"76": ` + entry("Mint76", cidV0) + `, "674": {"msg": ["hi"]}}`,
 		// Label 721 has the token's entry, so the other label is not looked at.
@@ -705,8 +551,8 @@ func TestOtherLabelForm(t *testing.T) {
 		// The third asset's transaction carries the entry of another policy.
 		`{"76": ` + entry("Mint76", cidV0) + `}`,
 	}
-	for i, h := range f.holdings {
-		f.infos = append(f.infos, map[string]any{"policy_id": h["policy_id"], "asset_name": h["asset_name"], "fingerprint": h["fingerprint"],
+	for i, h := range f.Holdings {
+		f.Infos = append(f.Infos, map[string]any{"policy_id": h["policy_id"], "asset_name": h["asset_name"], "fingerprint": h["fingerprint"],
 			"mint_cnt": 1, "minting_tx_hash": fmt.Sprint("tx", i), "minting_tx_metadata": json.RawMessage(metas[i])})
 	}
 	jsonl := filepath.Join(t.TempDir(), "scan.jsonl")
@@ -754,17 +600,17 @@ func TestOtherLabelForm(t *testing.T) {
 
 // -address-only reads the one address and leaves the rest of the wallet.
 func TestAddressOnly(t *testing.T) {
-	f := newWallet(t)
+	f := testutil.NewWallet(t)
 	out, code := runWallet(t, f, "", "-address-only", base1)
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, out)
 	}
 	sent := false
-	for i, p := range f.paths {
-		if p == "/account_assets" || strings.Contains(f.bodies[i], stake1) {
+	for i, p := range f.Paths {
+		if p == "/account_assets" || strings.Contains(f.Bodies[i], stake1) {
 			t.Errorf("the stake address was sent to %s", p)
 		}
-		sent = sent || (p == "/address_assets" && strings.Contains(f.bodies[i], base1))
+		sent = sent || (p == "/address_assets" && strings.Contains(f.Bodies[i], base1))
 	}
 	if !sent || !strings.Contains(out, "only the tokens at that one address are read (-address-only)") {
 		t.Errorf("sent %v, output %s", sent, out)
@@ -774,7 +620,7 @@ func TestAddressOnly(t *testing.T) {
 // With a token, the program says that Koios can tie the addresses to the
 // token's account, and sends the token only in the Authorization header.
 func TestTokenNotice(t *testing.T) {
-	f := newWallet(t)
+	f := testutil.NewWallet(t)
 	srv := httptest.NewServer(f)
 	defer srv.Close()
 	t.Setenv("REPINIT_KOIOS_URL", srv.URL)
@@ -786,15 +632,15 @@ func TestTokenNotice(t *testing.T) {
 	if !strings.Contains(out.String(), "Koios can tie these addresses to that account. Running without the token avoids that.") {
 		t.Errorf("no token notice: %s", out.String())
 	}
-	if strings.Contains(out.String(), "secret-token") || f.auth[0] != "Bearer secret-token" {
-		t.Errorf("token printed or not sent: %v", f.auth)
+	if strings.Contains(out.String(), "secret-token") || f.Auth[0] != "Bearer secret-token" {
+		t.Errorf("token printed or not sent: %v", f.Auth)
 	}
-	for i := range f.paths {
-		if strings.Contains(f.queries[i]+f.bodies[i], "secret-token") {
+	for i := range f.Paths {
+		if strings.Contains(f.Queries[i]+f.Bodies[i], "secret-token") {
 			t.Error("token sent outside the header")
 		}
 	}
-	f2 := newWallet(t)
+	f2 := testutil.NewWallet(t)
 	o2, _ := runWallet(t, f2, "", stake1)
 	if strings.Contains(o2, "Koios token is in use") {
 		t.Error("token notice without a token")
@@ -803,11 +649,11 @@ func TestTokenNotice(t *testing.T) {
 
 // -check says what would be sent and sends nothing.
 func TestCheckOnly(t *testing.T) {
-	f := newWallet(t)
+	f := testutil.NewWallet(t)
 	t.Setenv("REPINIT_KOIOS_TOKEN", "")
 	out, code := runWallet(t, f, stake1+" "+base1+" "+enter+"\n", "-check")
-	if code != 0 || len(f.paths) != 0 {
-		t.Fatalf("exit %d, requests %v: %s", code, f.paths, out)
+	if code != 0 || len(f.Paths) != 0 {
+		t.Fatalf("exit %d, requests %v: %s", code, f.Paths, out)
 	}
 	for _, want := range []string{"These addresses would be sent to Koios", "  " + stake1, "is covered by its stake address", "  " + enter, "nothing was sent"} {
 		if !strings.Contains(out, want) {

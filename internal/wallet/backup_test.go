@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -25,75 +24,6 @@ import (
 
 // fp makes a string shaped like a CIP-14 fingerprint.
 func fp(n int) string { return fmt.Sprintf("asset1%s%d%d", strings.Repeat("q", 36), n+1, n+1) }
-
-type fakeNet struct {
-	t   *testing.T
-	dag *testutil.MemDAG
-
-	mu  sync.Mutex
-	raw map[string]int // raw block requests by CID
-	car map[string]int // CAR requests by CID
-}
-
-func (f *fakeNet) count() (raw, car int) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, n := range f.raw {
-		raw += n
-	}
-	for _, n := range f.car {
-		car += n
-	}
-	return raw, car
-}
-
-func newFakeNet(t *testing.T, dag *testutil.MemDAG, pinata map[string]bool) (gw, router string, f *fakeNet) {
-	f = &fakeNet{t: t, dag: dag, raw: map[string]int{}, car: map[string]int{}}
-	g := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		c, err := cid.Decode(strings.TrimPrefix(r.URL.Path, "/ipfs/"))
-		if err != nil {
-			t.Errorf("gateway asked for %q", r.URL.Path)
-			http.Error(rw, "bad", 400)
-			return
-		}
-		data, err := dag.Get(c)
-		switch r.URL.Query().Get("format") {
-		case "raw":
-			f.mu.Lock()
-			f.raw[c.String()]++
-			f.mu.Unlock()
-			if err != nil {
-				http.Error(rw, "not found", 404)
-				return
-			}
-			rw.Header().Set("Content-Type", "application/vnd.ipld.raw")
-			rw.Write(data)
-		case "car":
-			f.mu.Lock()
-			f.car[c.String()]++
-			f.mu.Unlock()
-			if err != nil {
-				http.Error(rw, "not found", 404)
-				return
-			}
-			rw.Header().Set("Content-Type", "application/vnd.ipld.car; version=1")
-			rw.Write(testutil.CAR(t, dag, c))
-		default:
-			t.Errorf("gateway request %q", r.URL.String())
-		}
-	}))
-	t.Cleanup(g.Close)
-	rt := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		c, _ := cid.Decode(strings.TrimPrefix(r.URL.Path, "/routing/v1/providers/"))
-		if c.Defined() && pinata[canonical(c)] {
-			rw.Write([]byte(`{"Providers":[{"Schema":"peer","ID":"12D3KooWp","Addrs":["/dnsaddr/bitswap.pinata.cloud"]}]}`))
-			return
-		}
-		http.Error(rw, "", 404)
-	}))
-	t.Cleanup(rt.Close)
-	return g.URL, rt.URL, f
-}
 
 func ipfsRef(field string, c cid.Cid, path, media string) refRecord {
 	return refRecord{Field: field, Class: "ipfs", CID: c.String(), Path: path, MediaType: media, Value: "ipfs://" + c.String()}
@@ -213,7 +143,7 @@ func TestBackupWallet(t *testing.T) {
 		}},
 	}
 	in := writeScan(t, recs)
-	gw, rt, net := newFakeNet(t, dag, map[string]bool{canonical(a): true})
+	gw, rt, net := testutil.NewFakeIPFS(t, dag, map[string]bool{canonical(a): true})
 	dir := filepath.Join(t.TempDir(), "work")
 
 	run := func(extra ...string) string {
@@ -309,14 +239,14 @@ func TestBackupWallet(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "cars", large.String()+".car")); err == nil {
 		t.Error("the file over the size limit was backed up")
 	}
-	net.mu.Lock()
-	if net.car[b.String()] != 0 {
+	net.Mu.Lock()
+	if net.Car[b.String()] != 0 {
 		t.Error("a single-block file was asked for again as a CAR")
 	}
-	if net.car[a.String()]+net.car[aV1.String()] != 1 {
-		t.Errorf("the two forms of one CID were fetched %d times", net.car[a.String()]+net.car[aV1.String()])
+	if net.Car[a.String()]+net.Car[aV1.String()] != 1 {
+		t.Errorf("the two forms of one CID were fetched %d times", net.Car[a.String()]+net.Car[aV1.String()])
 	}
-	net.mu.Unlock()
+	net.Mu.Unlock()
 
 	rep, _ := os.ReadFile(filepath.Join(dir, reportName))
 	t.Logf("first run's output:\n%s", out)
@@ -327,9 +257,9 @@ func TestBackupWallet(t *testing.T) {
 	}
 
 	// A second run asks nothing again and changes nothing.
-	raw1, car1 := net.count()
+	raw1, car1 := net.Count()
 	out = run()
-	if raw2, car2 := net.count(); raw2 != raw1 || car2 != car1 {
+	if raw2, car2 := net.Count(); raw2 != raw1 || car2 != car1 {
 		t.Errorf("a second run sent %d raw and %d CAR requests more", raw2-raw1, car2-car1)
 	}
 	if !strings.Contains(out, "Check: 0 of") {
