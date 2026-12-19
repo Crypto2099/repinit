@@ -188,19 +188,18 @@ func TestOldRecordsWithARefusalAreAskedAgain(t *testing.T) {
 // A block that cannot be kept on disk stops the check; nothing is recorded
 // about the target, so the next run asks again.
 func TestADiskErrorStopsTheCheck(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root ignores permissions")
-	}
 	noPace(t)
 	dag := testutil.NewMemDAG()
 	c := testutil.ImportFile(t, dag, pngBytes(31, 500), testutil.KuboDefault)
 	gw, rt, _ := testutil.NewFakeIPFS(t, dag, nil)
 	in := writeScan(t, []record{{Fingerprint: fp(1), FingerprintMatches: true, PolicyID: "p", AssetName: "01", References: []refRecord{ipfsRef("image", c, "", "image/png")}}})
 	dir := filepath.Join(t.TempDir(), "work")
-	os.MkdirAll(dir, 0o755)
-	blocks := filepath.Join(dir, blocksDirName)
-	os.Mkdir(blocks, 0o555)
-	t.Cleanup(func() { os.Chmod(blocks, 0o755) })
+	os.MkdirAll(filepath.Join(dir, blocksDirName), 0o755)
+	// A directory where the block's file belongs: the write cannot put the
+	// block there on any system, whatever it does with permissions.
+	if err := os.Mkdir(blockPath(filepath.Join(dir, blocksDirName), c), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	out, code := runBk(t, dir, "-in", in, "-gateways", gw, "-router", rt, "-check-only")
 	if code == 0 || !strings.Contains(out, "could not keep block") {
 		t.Fatalf("exit %d:\n%s", code, out)
