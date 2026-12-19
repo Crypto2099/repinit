@@ -433,6 +433,32 @@ func (s *Session) Select(ctx context.Context, ch Choices) (Selection, error) {
 	if other == nil {
 		other = func(string) bool { return false }
 	}
+	// Content an earlier run saved and verified stays chosen whatever this
+	// run's answers are: it is on disk, so the report counts it.
+	if m, err := s.manifest(); err == nil {
+		have := map[string]bool{}
+		m.View(func(m *manifest.Manifest) {
+			for _, p := range m.Pins {
+				if p.Backup != nil && p.Backup.Status == manifest.BackupOK {
+					if c, err := cid.Decode(p.CID); err == nil {
+						have[canonical(c)] = true
+					}
+				}
+			}
+		})
+		asked := other
+		other = func(k string) bool {
+			if asked(k) {
+				return true
+			}
+			if c := s.checks[k]; c != nil && c.Found {
+				if e, err := cid.Decode(c.End); err == nil {
+					return have[canonical(e)]
+				}
+			}
+			return false
+		}
+	}
 	s.p = buildPlan(s.records, other)
 	s.rows, s.bres = nil, nil
 	s.sel = selectTargetsMax(s.p, s.checks, ch.Cap, ch.OtherCap, ch.MaxFile)

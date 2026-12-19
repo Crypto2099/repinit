@@ -176,3 +176,26 @@ func TestWalletFlowInterruptedWhileNamingTheFiles(t *testing.T) {
 	}
 	need(t, out, "The run was interrupted.", "No report was written yet")
 }
+
+// A re-run that answers no, or presses Enter, to every question still counts
+// what an earlier run saved: the files are on disk.
+func TestWalletFlowRerunCountsWhatTheFirstRunSaved(t *testing.T) {
+	w := newFlowWallet(t, 0)
+	dir := t.TempDir()
+	if out, err := runFlow(t, w.options(t, dir), consent+"y\n"); err != nil {
+		t.Fatalf("first run: %v\n%s", err, out)
+	}
+	out, err := runFlow(t, w.options(t, dir), strings.Repeat("\n", 12))
+	if err != nil {
+		t.Fatalf("second run: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "Listed but not saved") {
+		t.Errorf("saved files were called listed:\n%s", out)
+	}
+	need(t, out, "Saved: 4 files")
+	rep, _ := os.ReadFile(filepath.Join(dir, "report.txt"))
+	idx, _ := os.ReadFile(filepath.Join(dir, "index.csv"))
+	if strings.Contains(string(rep), "Named by something other than") || strings.Contains(string(idx), "listed for you to decide") {
+		t.Errorf("report or index.csv list saved files as undecided:\n%s\n%s", rep, idx)
+	}
+}
