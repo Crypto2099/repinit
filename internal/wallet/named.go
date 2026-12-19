@@ -227,6 +227,9 @@ func (n *namer) one(ctx context.Context, r bref, row *indexRow, base string, ima
 	case selTooLarge:
 		row.Status = fmt.Sprintf("left out: %s is over the %s limit", human(int64(chk.DAGBytes)), human(n.sel.capFor(r)))
 		return
+	case selTooBig:
+		row.Status = fmt.Sprintf("left out: %s is too large for the format of this drive", human(int64(chk.DAGBytes)))
+		return
 	case selNotFound:
 		row.Status = "not found"
 		if chk != nil && chk.Missing != "" && chk.Missing != chk.Root {

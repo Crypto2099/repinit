@@ -121,6 +121,18 @@ type CheckSummary struct {
 	// Listed counts the targets only referenced outside image, files and
 	// logo.
 	Listed int
+	// OtherFound and OtherBytes count the listed targets that were found
+	// and their size by root blocks; OtherOver and OtherOverBytes those of
+	// them over the limit.
+	OtherFound     int
+	OtherBytes     int64
+	OtherOver      int
+	OtherOverBytes int64
+	// OverDrive counts the found targets to back up that no single file of
+	// the drive's format can hold, with their size; OverDrive counts the
+	// ones over the limit too only once, as over the limit.
+	OverDrive      int
+	OverDriveBytes int64
 }
 
 // Selection says what the check decided to back up.
@@ -148,6 +160,10 @@ type Choices struct {
 	Cap int64
 	// OtherCap is the same for content only named by other references.
 	OtherCap int64
+	// MaxFile is the largest content the drive can hold in one file, in
+	// bytes; 0 sets no bound. Content over it is left out with that reason,
+	// whatever Cap says.
+	MaxFile int64
 	// Other says whether the reference with this key (a target, or the
 	// value of a data: or web reference) is to be saved; nil saves none.
 	Other func(key string) bool
@@ -313,6 +329,9 @@ func (s *Session) setup() {
 		if testPace != nil {
 			clients[i].Pace, clients[i].Backoff = *testPace, *testPace
 			clients[i].Patience = 2 * time.Second
+		} else if o.NoPace {
+			clients[i].Pace, clients[i].Backoff = 0, 0
+			clients[i].Patience = 2 * time.Second
 		}
 	}
 	var rc *routing.Client
@@ -320,6 +339,8 @@ func (s *Session) setup() {
 		rc = routing.New(o.Router)
 		if testPace != nil {
 			rc.Pace = *testPace
+		} else if o.NoPace {
+			rc.Pace = 0
 		}
 	}
 	s.clients, s.rc = clients, rc
@@ -355,12 +376,16 @@ func (s *Session) Check(ctx context.Context, co CheckOptions) error {
 // Summarize counts what the check found, before anything is selected. It
 // counts the targets as Choices with no limit and no other reference chosen
 // would; a size over limit is counted against the limit passed.
-func (s *Session) Summarize(limit int64) CheckSummary {
+func (s *Session) Summarize(limit int64) CheckSummary { return s.SummarizeFor(limit, 0) }
+
+// SummarizeFor is Summarize for a drive whose files cannot be larger than
+// maxFile bytes, 0 for no bound.
+func (s *Session) SummarizeFor(limit, maxFile int64) CheckSummary {
 	var c CheckSummary
 	if s.p == nil {
 		return c
 	}
-	sel := selectTargets(s.p, s.checks, limit, limit)
+	sel := selectTargetsMax(s.p, s.checks, limit, limit, maxFile)
 	c.Targets = len(s.p.targets)
 	for _, t := range s.p.targets {
 		r := s.checks[t.Key]
@@ -381,8 +406,17 @@ func (s *Session) Summarize(limit int64) CheckSummary {
 		case selTooLarge:
 			c.OverLimit++
 			c.OverLimitBytes = addSat(c.OverLimitBytes, satSize(r.DAGBytes))
+		case selTooBig:
+			c.OverDrive++
+			c.OverDriveBytes = addSat(c.OverDriveBytes, satSize(r.DAGBytes))
 		case selListed:
 			c.Listed++
+			c.OtherFound++
+			c.OtherBytes = addSat(c.OtherBytes, satSize(r.DAGBytes))
+			if limit > 0 && r.DAGBytes > uint64(limit) {
+				c.OtherOver++
+				c.OtherOverBytes = addSat(c.OtherOverBytes, satSize(r.DAGBytes))
+			}
 		}
 	}
 	return c
@@ -401,7 +435,7 @@ func (s *Session) Select(ctx context.Context, ch Choices) (Selection, error) {
 	}
 	s.p = buildPlan(s.records, other)
 	s.rows, s.bres = nil, nil
-	s.sel = selectTargets(s.p, s.checks, ch.Cap, ch.OtherCap)
+	s.sel = selectTargetsMax(s.p, s.checks, ch.Cap, ch.OtherCap, ch.MaxFile)
 	printSelection(s.out, s.sel)
 	if err := writeOthers(s.o.Dir, s.p, s.checks); err != nil {
 		return Selection{}, err
@@ -440,7 +474,7 @@ func (s *Session) Space() (need, free int64, err error) {
 	if s.sel == nil {
 		return 0, 0, errors.New("nothing has been selected")
 	}
-	return spaceNeeded(s.o.Dir, s.sel)
+	return spaceNeeded(s.o.Dir, s.sel, s.o.FreeSpace)
 }
 
 // Backup saves a verified CAR of every selected CID, unless the session is

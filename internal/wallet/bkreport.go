@@ -29,6 +29,9 @@ type Advice struct {
 	Other string
 	// OverSize names a backup that failed for being larger than expected.
 	OverSize string
+	// Plain puts a section of plain advice at the top of the report and
+	// the technical sections after it.
+	Plain bool
 }
 
 // commandAdvice is the advice the walletscan command gives. buildReport
@@ -58,6 +61,9 @@ func buildReport(p *bplan, checks map[string]*checkRec, sel *selection, rows []i
 	w("Wallet backup report, %s", time.Now().UTC().Format("2006-01-02 15:04 UTC"))
 	w("Folder: %s", dir)
 	w("")
+	if adv.Plain {
+		writeAdvice(&b, runOutcome(p, rows))
+	}
 
 	// Assets.
 	saved := map[int]bool{}

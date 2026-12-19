@@ -88,6 +88,12 @@ type Options struct {
 	// OnCheck, if set, is called for every target the check finishes, beside
 	// the line the check prints.
 	OnCheck func(CheckEvent)
+	// FreeSpace, if set, replaces the reading of the disk's free space, for
+	// tests.
+	FreeSpace func(dir string) (uint64, error)
+	// NoPace takes the pause between requests out of the gateway and
+	// routing clients, for tests.
+	NoPace bool
 	// Manifest, if set, is the folder's manifest as the caller already holds
 	// it. The session uses it instead of opening a second copy, so nothing
 	// either writes is overwritten by the other.
@@ -516,6 +522,7 @@ const (
 	selLimited  = "not answered"
 	selPath     = "path not followed"
 	selTooLarge = "over the size limit"
+	selTooBig   = "too large for this drive"
 	selListed   = "listed for you to decide"
 	selNotFile  = "not a file or folder"
 )
@@ -530,6 +537,13 @@ func limit(t *btarget, capBase, capOther int64) int64 {
 }
 
 func selectTargets(p *bplan, checks map[string]*checkRec, capBase, capOther int64) *selection {
+	return selectTargetsMax(p, checks, capBase, capOther, 0)
+}
+
+// selectTargetsMax is selectTargets with a bound on the size of one file the
+// drive can hold, 0 for none: content over it is left out whatever the
+// limits say.
+func selectTargetsMax(p *bplan, checks map[string]*checkRec, capBase, capOther, maxFile int64) *selection {
 	s := &selection{state: map[string]string{}, end: map[string]string{}, cap: capBase, otherCap: capOther, limitOf: map[string]int64{}}
 	seen := map[string]bool{}
 	for _, t := range p.targets {
@@ -558,6 +572,8 @@ func selectTargets(p *bplan, checks map[string]*checkRec, capBase, capOther int6
 			s.state[t.Key] = selNotFile
 		case limit(t, capBase, capOther) > 0 && r.DAGBytes > uint64(limit(t, capBase, capOther)):
 			s.state[t.Key] = selTooLarge
+		case maxFile > 0 && r.DAGBytes > uint64(maxFile):
+			s.state[t.Key] = selTooBig
 		default:
 			s.state[t.Key] = selBackup
 			l := limit(t, capBase, capOther)
@@ -617,14 +633,17 @@ func satSize(u uint64) int64 { return int64(min(u, math.MaxInt64)) }
 // spaceNeeded says how much disk the selection still needs in dir, counting
 // the named files as much again as the CARs, and how much is free. A free
 // figure that cannot be read is an error.
-func spaceNeeded(dir string, s *selection) (need, free int64, err error) {
+func spaceNeeded(dir string, s *selection, freeSpace func(string) (uint64, error)) (need, free int64, err error) {
+	if freeSpace == nil {
+		freeSpace = diskfree.Free
+	}
 	for _, b := range s.backup {
 		if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(manifest.CARPath(b.CID)))); err == nil {
 			continue
 		}
 		need = addSat(need, b.Size)
 	}
-	f, err := diskfree.Free(dir)
+	f, err := freeSpace(dir)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -775,3 +794,8 @@ func copyFile(src, dst string) error {
 	}
 	return fsutil.Rename(tmp, dst)
 }
+
+// OtherChoice reads an answer given in advance to the question about
+// references outside image, files and logo: "none", "all", or the name of a
+// file of references, one per line, as others.csv lists them.
+func OtherChoice(v string) (func(key string) bool, error) { return otherChoice(v) }
