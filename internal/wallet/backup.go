@@ -1,4 +1,4 @@
-package main
+package wallet
 
 // The backup subcommand reads the records a scan wrote and backs up the
 // files they name: it checks every IPFS reference (who announces it, and

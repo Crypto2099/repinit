@@ -1,4 +1,4 @@
-package main
+package wallet
 
 // The report says, per class, what happened to the wallet's files, and
 // lists the ones that were not saved by asset, not found first. It never

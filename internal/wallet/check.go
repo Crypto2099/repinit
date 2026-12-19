@@ -1,4 +1,4 @@
-package main
+package wallet
 
 // The check asks, for each target, who announces it and for its root block.
 // For a reference into a folder it walks the path one raw block at a time,

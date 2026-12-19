@@ -1,4 +1,4 @@
-package main
+package wallet
 
 // A web link in metadata is fetched only as a copy that cannot be verified
 // (decision 5 of wallet-scan.md). The link is written by whoever minted the

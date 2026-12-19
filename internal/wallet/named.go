@@ -1,4 +1,4 @@
-package main
+package wallet
 
 // Named files are written from verified blocks, so each is exactly the
 // content of its CID, under <fingerprint>_<role>.<ext> in media/. The
