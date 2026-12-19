@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
@@ -105,6 +106,7 @@ type Client struct {
 
 	mu      sync.Mutex
 	next    time.Time // pacing: no request starts before this
+	answers uint64    // requests the gateway has answered, a refusal for rate apart
 	rest    time.Time // after a refusal: no request starts before this
 	told    time.Time // the rest that OnLimited has been called for
 	turns   uint64    // turns given so far; each carries its number
@@ -359,6 +361,7 @@ func (g *Client) turn(ctx context.Context, holding bool) (uint64, error) {
 func (g *Client) answered() {
 	g.mu.Lock()
 	g.inRow = 0
+	g.answers++
 	g.mu.Unlock()
 }
 
@@ -522,6 +525,12 @@ func (m *markedReader) cut(err error) bool {
 	return errors.Is(err, io.ErrUnexpectedEOF)
 }
 
+func (g *Client) answerCount() uint64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.answers
+}
+
 // block makes one raw block request. It calls answered once the gateway
 // has given any answer but a refusal for coming too soon.
 func (g *Client) block(ctx context.Context, c cid.Cid, idle time.Duration, answered func()) ([]byte, error) {
@@ -534,8 +543,15 @@ func (g *Client) block(ctx context.Context, c cid.Cid, idle time.Duration, answe
 	// Whether the request reached the gateway: an error before that is
 	// the gateway being out of reach, not an answer about the block.
 	var wrote atomic.Bool
+	var answersAtWrite atomic.Uint64
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		WroteRequest: func(httptrace.WroteRequestInfo) { wrote.Store(true) },
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			// A write that failed did not reach the gateway.
+			if info.Err == nil {
+				answersAtWrite.Store(g.answerCount())
+				wrote.Store(true)
+			}
+		},
 	})
 
 	u := g.Base + "/ipfs/" + c.String() + "?format=raw"
@@ -550,10 +566,20 @@ func (g *Client) block(ctx context.Context, c cid.Cid, idle time.Duration, answe
 		if parent.Err() != nil {
 			return nil, err
 		}
-		if !wrote.Load() {
+		// The trace sees a write into the transport's buffer, not the
+		// flush to the connection, so a write that failed is read from
+		// the error as well.
+		var op *net.OpError
+		if !wrote.Load() || (errors.As(err, &op) && op.Op == "write") {
 			return nil, &unreachableError{err: err}
 		}
 		if it.Fired() {
+			// Silence after the request was sent is the gateway searching
+			// only if it answered something else meanwhile; otherwise it
+			// may not be working at all.
+			if g.answerCount() <= answersAtWrite.Load() {
+				return nil, &unreachableError{err: fmt.Errorf("no answer within %s, and no other request was answered meanwhile", idle)}
+			}
 			return nil, fmt.Errorf("no answer within %s", idle)
 		}
 		return nil, err

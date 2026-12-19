@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -85,7 +86,7 @@ func TestIsUnavailableByWhereTheRequestEnded(t *testing.T) {
 		{"gateway timeout", status(504), nil, time.Minute, false},
 		{"not found", status(404), nil, time.Minute, false},
 		{"gone", status(410), nil, time.Minute, false},
-		{"no answer after the request was sent", silent.URL, nil, 150 * time.Millisecond, false},
+		{"no answer, and nothing else answered", silent.URL, nil, 150 * time.Millisecond, true},
 		{"stall after the gateway answered", stall.URL, nil, 150 * time.Millisecond, false},
 	} {
 		g := gateway.New(tc.base)
@@ -101,5 +102,56 @@ func TestIsUnavailableByWhereTheRequestEnded(t *testing.T) {
 		if got := gateway.IsUnavailable(err); got != tc.want {
 			t.Errorf("%s: IsUnavailable %v for %v", tc.name, got, err)
 		}
+	}
+}
+
+// A request the gateway holds is a search only if the gateway answered
+// another request meanwhile.
+func TestSilenceIsASearchOnlyIfTheGatewayAnsweredMeanwhile(t *testing.T) {
+	held := someCID(t)
+	h2, _ := mh.Sum([]byte("y"), mh.SHA2_256, -1)
+	served := cid.NewCidV1(cid.Raw, h2)
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, held.String()) {
+			<-r.Context().Done()
+			return
+		}
+		http.Error(rw, "nf", 404)
+	}))
+	defer srv.Close()
+	g := gateway.New(srv.URL)
+	g.Pace, g.Backoff = 0, 0
+	errc := make(chan error, 1)
+	go func() {
+		_, err := g.Block(context.Background(), held, 400*time.Millisecond)
+		errc <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	if _, err := g.Block(context.Background(), served, time.Second); err == nil {
+		t.Fatal("no 404")
+	}
+	if err := <-errc; err == nil || gateway.IsUnavailable(err) {
+		t.Errorf("a held request while another was answered: %v", err)
+	}
+}
+
+// brokenConn fails every write with a timeout.
+type brokenConn struct{ net.Conn }
+
+func (brokenConn) Write([]byte) (int, error) { return 0, &net.OpError{Op: "write", Err: timeoutErr{}} }
+
+// A request whose write failed never reached the gateway.
+func TestAFailedWriteIsNotAWrittenRequest(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	g := gateway.New(srv.URL)
+	g.Pace, g.Backoff = 0, 0
+	g.HTTP = &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, n, a string) (net.Conn, error) {
+		c, err := (&net.Dialer{}).DialContext(ctx, n, a)
+		return brokenConn{c}, err
+	}}}
+	_, err := g.Block(context.Background(), someCID(t), time.Minute)
+	if err == nil || !gateway.IsUnavailable(err) || !strings.Contains(err.Error(), "could not be reached") {
+		t.Errorf("not unreachable: %v", err)
 	}
 }
