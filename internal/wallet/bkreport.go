@@ -31,14 +31,27 @@ type Advice struct {
 	OverSize string
 }
 
-// CommandAdvice is the advice the walletscan command gives.
-var CommandAdvice = Advice{
-	NotRun:   "Not run (-check-only).",
-	Other:    "To back some up, run again with -other and a file of the references you want.",
-	OverSize: "larger than the root block said, or over -max-size",
+// commandAdvice is the advice the walletscan command gives. buildReport
+// fills any empty field of its Advice from it.
+func commandAdvice() Advice {
+	return Advice{
+		NotRun:   "Not run (-check-only).",
+		Other:    "To back some up, run again with -other and a file of the references you want.",
+		OverSize: "larger than the root block said, or over -max-size",
+	}
 }
 
 func buildReport(p *bplan, checks map[string]*checkRec, sel *selection, rows []indexRow, m *manifest.Manifest, bres *backup.Result, dir string, adv Advice) string {
+	def := commandAdvice()
+	if adv.NotRun == "" {
+		adv.NotRun = def.NotRun
+	}
+	if adv.Other == "" {
+		adv.Other = def.Other
+	}
+	if adv.OverSize == "" {
+		adv.OverSize = def.OverSize
+	}
 	var b strings.Builder
 	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
 

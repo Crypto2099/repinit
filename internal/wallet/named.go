@@ -74,14 +74,13 @@ type indexRow struct {
 }
 
 type namer struct {
-	dir     string
-	m       *manifest.Manifest
-	p       *bplan
-	checks  map[string]*checkRec
-	sel     *selection
-	web     bool
-	maxSize int64
-	out     io.Writer
+	dir    string
+	m      *manifest.Manifest
+	p      *bplan
+	checks map[string]*checkRec
+	sel    *selection
+	web    bool
+	out    io.Writer
 
 	// written maps a content key (a canonical CID, or the hash of inline
 	// data) to the first file written with it, so others are hard links.
@@ -218,7 +217,7 @@ func (n *namer) one(ctx context.Context, r bref, row *indexRow, base string, ima
 		row.Status = selListed
 		return
 	case selTooLarge:
-		row.Status = fmt.Sprintf("left out: %s is over the %s limit", human(int64(chk.DAGBytes)), human(n.maxSize))
+		row.Status = fmt.Sprintf("left out: %s is over the %s limit", human(int64(chk.DAGBytes)), human(n.sel.capFor(r)))
 		return
 	case selNotFound:
 		row.Status = "not found"

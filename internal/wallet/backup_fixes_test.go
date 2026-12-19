@@ -301,10 +301,10 @@ func TestDeclaredSizesThatOverflowAreOverTheCap(t *testing.T) {
 	tgt := &btarget{Key: canonical(root), Root: root, asked: true}
 	p := &bplan{targets: []*btarget{tgt}}
 	checks := map[string]*checkRec{tgt.Key: {Key: tgt.Key, Found: true, End: root.String(), Kind: kind, DAGBytes: dagBytes}}
-	if s := selectTargets(p, checks, 100_000_000); s.state[tgt.Key] != selTooLarge {
+	if s := selectTargets(p, checks, 100_000_000, 100_000_000); s.state[tgt.Key] != selTooLarge {
 		t.Errorf("with a cap: %q", s.state[tgt.Key])
 	}
-	s := selectTargets(p, checks, 0)
+	s := selectTargets(p, checks, 0, 0)
 	if len(s.backup) != 1 || s.backup[0].Size != math.MaxInt64 {
 		t.Errorf("without a cap: %+v", s.backup)
 	}

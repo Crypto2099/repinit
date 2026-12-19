@@ -43,7 +43,8 @@ func PB(s string) string { return `{"bytes":"` + Hx(s) + `"}` }
 // FakeKoios serves one wallet's assets the way Koios does, and records every
 // request.
 type FakeKoios struct {
-	mu       sync.Mutex
+	// Mu guards the request records below while the fake serves.
+	Mu       sync.Mutex
 	Paths    []string
 	Queries  []string
 	Bodies   []string
@@ -51,21 +52,21 @@ type FakeKoios struct {
 	Holdings []map[string]string
 	AtAddr   []map[string]string
 	Infos    []map[string]any
-	// history holds each asset's mint history, by asset name in hex.
+	// History holds each asset's mint history, by asset name in hex.
 	History map[string]string
-	// deep is an asset name (hex) whose asset_info row the fake nests
+	// Deep is an asset name (hex) whose asset_info row the fake nests
 	// deeper than Go's JSON decoder accepts.
 	Deep string
 }
 
 func (f *FakeKoios) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
-	f.mu.Lock()
+	f.Mu.Lock()
 	f.Paths = append(f.Paths, r.URL.Path)
 	f.Queries = append(f.Queries, r.URL.RawQuery)
 	f.Bodies = append(f.Bodies, string(body))
 	f.Auth = append(f.Auth, r.Header.Get("Authorization"))
-	f.mu.Unlock()
+	f.Mu.Unlock()
 	switch r.URL.Path {
 	case "/account_assets", "/address_assets":
 		if r.URL.Query().Get("offset") != "0" {

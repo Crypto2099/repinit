@@ -161,7 +161,7 @@ func (n *namer) webCopy(ctx context.Context, r bref, row *indexRow, base string)
 	if n.client == nil {
 		n.client = webClient(2 * time.Minute)
 	}
-	data, ct, err := fetchWeb(ctx, n.client, r.value, n.maxSize)
+	data, ct, err := fetchWeb(ctx, n.client, r.value, n.sel.capFor(r))
 	if err != nil {
 		row.Status, row.Note = stWebFailed, err.Error()
 		return

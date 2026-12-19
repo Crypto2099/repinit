@@ -193,7 +193,7 @@ func (ck *checker) run(ctx context.Context, targets []*btarget, recheck bool) (m
 				ck.done++
 				ck.show(rec, ck.done, len(todo))
 				if ck.onCheck != nil {
-					ck.onCheck(CheckEvent{Done: ck.done, Total: len(todo), Root: rec.Root, Path: rec.Path, Found: rec.Found, Limited: rec.Limited, PathError: rec.PathError, Kind: rec.Kind, Bytes: rec.DAGBytes})
+					ck.onCheck(CheckEvent{Done: ck.done, Total: len(todo), Root: rec.Root, Path: netutil.Clean(rec.Path, 200), Found: rec.Found, Limited: rec.Limited, PathError: rec.PathError, Kind: rec.Kind, Bytes: rec.DAGBytes})
 				}
 				ck.mu.Unlock()
 			}

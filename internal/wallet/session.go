@@ -7,11 +7,13 @@ package wallet
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/crypto2099/repinit/internal/backup"
 	"github.com/crypto2099/repinit/internal/fsutil"
@@ -36,6 +38,7 @@ type CheckEvent struct {
 
 // ScanOptions says what to scan. Exactly one of Policy and Addresses is set.
 type ScanOptions struct {
+	// Policy is a policy ID in hex, in either case.
 	Policy      string
 	Prefix      string
 	Limit       int
@@ -47,7 +50,19 @@ type ScanOptions struct {
 }
 
 func (so ScanOptions) options() (options, error) {
-	o := options{policy: so.Policy, prefix: so.Prefix, limit: so.Limit, addressOnly: so.AddressOnly, history: so.History, token: so.Token}
+	policy := strings.ToLower(strings.TrimSpace(so.Policy))
+	switch {
+	case policy == "" && len(so.Addresses) == 0:
+		return options{}, errors.New("nothing to scan: give a policy ID or addresses")
+	case policy != "" && len(so.Addresses) > 0:
+		return options{}, errors.New("give either a policy ID or addresses, not both")
+	}
+	if policy != "" {
+		if b, err := hex.DecodeString(policy); err != nil || len(b) != 28 {
+			return options{}, errors.New("a policy ID is 56 hex digits")
+		}
+	}
+	o := options{policy: policy, prefix: so.Prefix, limit: so.Limit, addressOnly: so.AddressOnly, history: so.History, token: so.Token}
 	seen := map[string]bool{}
 	for i, w := range so.Addresses {
 		a, err := parseAddress(w)
@@ -64,7 +79,8 @@ func (so ScanOptions) options() (options, error) {
 
 // Route sorts the addresses of so into the stake addresses and payment
 // addresses a scan sends, and says in sent which addresses go out and in
-// notes what to tell the user about the choice.
+// notes what to tell the user about the choice. The notes name stake
+// addresses in full: show them, do not log them.
 func Route(so ScanOptions) (stakes, payments, sent, notes []string, err error) {
 	o, err := so.options()
 	if err != nil {
@@ -111,13 +127,43 @@ type Selection struct {
 	Counts map[string]int
 }
 
+// CheckOptions are the answers the check needs.
+type CheckOptions struct {
+	// Node is the user's own IPFS node, asked after the gateways and used by
+	// the backup, or nil.
+	Node *kubo.Client
+	// Recheck asks again about the targets an earlier check did not find.
+	Recheck bool
+}
+
+// Choices are what the user decided about size and about the references
+// outside image, files and logo.
+type Choices struct {
+	// Cap is the largest content, in bytes, saved when an image, file or
+	// logo names it; 0 sets no limit.
+	Cap int64
+	// OtherCap is the same for content only named by other references.
+	OtherCap int64
+	// Other says whether the reference with this key (a target, or the
+	// value of a data: or web reference) is to be saved; nil saves none.
+	Other func(key string) bool
+}
+
+// BackupOptions are the answers the backup needs.
+type BackupOptions struct {
+	// IgnoreSpace starts the backup though Space says the disk is too full.
+	IgnoreSpace bool
+}
+
 // Session is one run in one working folder. It holds the folder's lock
 // until Close.
 type Session struct {
-	o    Options
-	out  io.Writer
-	lock *fsutil.Lock
+	o      Options
+	out    io.Writer
+	lock   *fsutil.Lock
+	locked bool // the session took the lock and releases it
 
+	records []record
 	p       *bplan
 	checks  map[string]*checkRec
 	sel     *selection
@@ -130,26 +176,42 @@ type Session struct {
 	askers  []blockAsker
 }
 
-// OpenSession creates the working folder if it is missing and locks it.
-func OpenSession(o Options, out io.Writer) (*Session, error) {
+// OpenSession creates the working folder if it is missing and locks it. A
+// caller that already holds the folder's lock passes it, and the session
+// leaves it held at Close; with a nil lock the session takes one.
+func OpenSession(o Options, out io.Writer, held *fsutil.Lock) (*Session, error) {
 	if err := os.MkdirAll(o.Dir, 0o755); err != nil {
 		return nil, err
+	}
+	if held != nil {
+		return &Session{o: o, out: out, lock: held}, nil
 	}
 	lock, err := fsutil.TryLock(filepath.Join(o.Dir, lockName))
 	if err != nil {
 		return nil, fmt.Errorf("another run is using %s: %w", o.Dir, err)
 	}
-	return &Session{o: o, out: out, lock: lock}, nil
+	return &Session{o: o, out: out, lock: lock, locked: true}, nil
 }
 
-// Close releases the folder.
-func (s *Session) Close() { s.lock.Unlock() }
+// Close releases the folder, if the session took its lock.
+func (s *Session) Close() {
+	if s.locked {
+		s.lock.Unlock()
+	}
+}
+
+// reset forgets what was built on an earlier scan.
+func (s *Session) reset() {
+	s.records, s.p, s.checks, s.sel, s.rows, s.bres = nil, nil, nil, nil, nil, nil
+}
 
 // Scan asks Koios for the assets and their metadata and keeps the records
 // as scan.jsonl in the folder, and the asset table and summary as scan.txt.
 // Each is written beside its final name and renamed into place when the scan
 // is complete, so a stopped scan leaves an earlier file as it was. Nothing
-// about the addresses reaches either file except what the records hold.
+// about the addresses reaches either file except what the records hold. A
+// scan that completes replaces the plan the session works on: call ReadScan
+// next.
 func (s *Session) Scan(ctx context.Context, c *koios.Client, so ScanOptions) (ScanResult, error) {
 	o, err := so.options()
 	if err != nil {
@@ -185,6 +247,9 @@ func (s *Session) Scan(ctx context.Context, c *koios.Client, so ScanOptions) (Sc
 		return ScanResult{}, err
 	}
 	outs := outputs{stdout: txt, stderr: s.out, jsonl: jsonl}
+	// The scan's notes go to scan.txt only while it runs.
+	was := c.Note
+	defer func() { c.Note = was }()
 	st, err := scan(ctx, c, o, outs, stakes, payments)
 	if err != nil {
 		return ScanResult{}, err
@@ -198,11 +263,13 @@ func (s *Session) Scan(ctx context.Context, c *koios.Client, so ScanOptions) (Sc
 		}
 	}
 	files = nil
+	s.reset()
 	return ScanResult{Assets: st.assets, Requests: st.requests}, nil
 }
 
-// ReadScan reads scan.jsonl, first copying o.In over it if that is set, and
-// plans the targets to check.
+// ReadScan reads scan.jsonl, first copying o.In over it if that is set,
+// plans the targets to check and reads the answers earlier checks kept in
+// check.jsonl, so Summarize works before Check.
 func (s *Session) ReadScan() (Counts, error) {
 	scanCopy := filepath.Join(s.o.Dir, scanCopyName)
 	if s.o.In != "" {
@@ -217,64 +284,60 @@ func (s *Session) ReadScan() (Counts, error) {
 		}
 		return Counts{}, err
 	}
-	choose, err := otherChoice(s.o.Other)
+	checks, err := readChecks(filepath.Join(s.o.Dir, checkName))
 	if err != nil {
 		return Counts{}, err
 	}
-	s.p = buildPlan(records, choose)
+	s.reset()
+	s.records, s.checks = records, checks
+	s.p = buildPlan(records, func(string) bool { return false })
 	fmt.Fprintf(s.out, "%d assets, %d references, %d distinct IPFS targets.\n", len(records), len(s.p.refs), len(s.p.targets))
 	return Counts{Assets: len(records), References: len(s.p.refs), Targets: len(s.p.targets)}, nil
 }
 
 // setup makes the clients the check and the backup share.
-func (s *Session) setup() error {
-	if s.clients != nil || s.askers != nil {
-		return nil
+func (s *Session) setup() {
+	if s.clients != nil || s.rc != nil {
+		return
 	}
 	o := s.o
-	s.clients = make([]*gateway.Client, len(o.Gateways))
+	clients := make([]*gateway.Client, len(o.Gateways))
 	for i, g := range o.Gateways {
-		s.clients[i] = gateway.New(g)
+		clients[i] = gateway.New(g)
 		if testPace != nil {
-			s.clients[i].Pace, s.clients[i].Backoff = *testPace, *testPace
+			clients[i].Pace, clients[i].Backoff = *testPace, *testPace
 		}
 	}
+	var rc *routing.Client
 	if o.Router != "" {
-		s.rc = routing.New(o.Router)
+		rc = routing.New(o.Router)
 		if testPace != nil {
-			s.rc.Pace = *testPace
+			rc.Pace = *testPace
 		}
 	}
-	if o.Kubo != "" {
-		node, err := kubo.New(o.Kubo)
-		if err != nil {
-			return fmt.Errorf("-kubo: %w", err)
-		}
-		s.node = node
-	}
-	for _, g := range s.clients {
-		s.askers = append(s.askers, gatewayAsker{g})
-	}
-	if s.node != nil {
-		s.askers = append(s.askers, kuboAsker{s.node})
-	}
-	return nil
+	s.clients, s.rc = clients, rc
 }
 
 // Check asks about every target of the scan that has no answer yet, keeping
 // the answers in check.jsonl.
-func (s *Session) Check(ctx context.Context) error {
+func (s *Session) Check(ctx context.Context, co CheckOptions) error {
 	if s.p == nil {
 		return errors.New("the scan has not been read")
 	}
-	if err := s.setup(); err != nil {
-		return err
+	s.setup()
+	var askers []blockAsker
+	for _, g := range s.clients {
+		askers = append(askers, gatewayAsker{g})
 	}
+	if co.Node != nil {
+		askers = append(askers, kuboAsker{co.Node})
+	}
+	s.node, s.askers = co.Node, askers
 	ck := &checker{
 		dir: s.o.Dir, gateways: s.clients, askers: s.askers, router: s.rc, workers: s.o.CheckWorkers,
 		idleFound: s.o.IdleFound, idleNobody: s.o.IdleNobody, out: s.out, onCheck: s.o.OnCheck,
 	}
-	checks, err := ck.run(ctx, s.p.targets, s.o.Recheck)
+	checks, err := ck.run(ctx, s.p.targets, co.Recheck)
 	if err != nil {
 		return err
 	}
@@ -282,13 +345,15 @@ func (s *Session) Check(ctx context.Context) error {
 	return nil
 }
 
-// Summarize counts what the check found, before anything is selected.
-func (s *Session) Summarize() CheckSummary {
+// Summarize counts what the check found, before anything is selected. It
+// counts the targets as Choices with no limit and no other reference chosen
+// would; a size over limit is counted against the limit passed.
+func (s *Session) Summarize(limit int64) CheckSummary {
 	var c CheckSummary
 	if s.p == nil {
 		return c
 	}
-	sel := selectTargets(s.p, s.checks, s.o.MaxSize)
+	sel := selectTargets(s.p, s.checks, limit, limit)
 	c.Targets = len(s.p.targets)
 	for _, t := range s.p.targets {
 		r := s.checks[t.Key]
@@ -303,12 +368,12 @@ func (s *Session) Summarize() CheckSummary {
 			c.NotFound++
 		default:
 			c.Found++
-			c.FoundBytes += int64(r.DAGBytes)
+			c.FoundBytes = addSat(c.FoundBytes, satSize(r.DAGBytes))
 		}
 		switch sel.state[t.Key] {
 		case selTooLarge:
 			c.OverLimit++
-			c.OverLimitBytes += int64(r.DAGBytes)
+			c.OverLimitBytes = addSat(c.OverLimitBytes, satSize(r.DAGBytes))
 		case selListed:
 			c.Listed++
 		}
@@ -316,14 +381,21 @@ func (s *Session) Summarize() CheckSummary {
 	return c
 }
 
-// Select decides what to back up from the check, prints it and lists the
-// references outside image, files and logo in others.csv.
-func (s *Session) Select(ctx context.Context) (Selection, error) {
+// Select decides what to back up from the check and the user's choices,
+// prints it and lists the references outside image, files and logo in
+// others.csv.
+func (s *Session) Select(ctx context.Context, ch Choices) (Selection, error) {
 	if s.p == nil || s.checks == nil {
 		return Selection{}, errors.New("the check has not run")
 	}
-	s.sel = selectTargets(s.p, s.checks, s.o.MaxSize)
-	printSelection(s.out, s.sel, s.o)
+	other := ch.Other
+	if other == nil {
+		other = func(string) bool { return false }
+	}
+	s.p = buildPlan(s.records, other)
+	s.rows, s.bres = nil, nil
+	s.sel = selectTargets(s.p, s.checks, ch.Cap, ch.OtherCap)
+	printSelection(s.out, s.sel)
 	if err := writeOthers(s.o.Dir, s.p, s.checks); err != nil {
 		return Selection{}, err
 	}
@@ -332,7 +404,7 @@ func (s *Session) Select(ctx context.Context) (Selection, error) {
 	}
 	out := Selection{Distinct: len(s.sel.backup), Counts: map[string]int{}}
 	for _, b := range s.sel.backup {
-		out.Bytes += b.Size
+		out.Bytes = addSat(out.Bytes, b.Size)
 	}
 	for _, v := range s.sel.state {
 		out.Counts[v]++
@@ -351,31 +423,46 @@ func (s *Session) manifest() (*manifest.Manifest, error) {
 	return s.m, nil
 }
 
-// Backup saves a verified CAR of every selected CID, unless the session is
-// only to check.
-func (s *Session) Backup(ctx context.Context) error {
+// Space says how much disk the selected backup and its named files still
+// need and how much is free, so the caller can ask before starting. A free
+// figure that cannot be read is an error.
+func (s *Session) Space() (need, free int64, err error) {
 	if s.sel == nil {
-		return errors.New("nothing has been selected")
+		return 0, 0, errors.New("nothing has been selected")
+	}
+	return spaceNeeded(s.o.Dir, s.sel)
+}
+
+// Backup saves a verified CAR of every selected CID, unless the session is
+// only to check. Without IgnoreSpace it refuses when Space says the disk is
+// too full. The result says how the backup ended, a stop included, which is
+// not an error.
+func (s *Session) Backup(ctx context.Context, bo BackupOptions) (backup.Result, error) {
+	if s.sel == nil {
+		return backup.Result{}, errors.New("nothing has been selected")
 	}
 	m, err := s.manifest()
 	if err != nil {
-		return err
+		return backup.Result{}, err
 	}
 	if s.o.CheckOnly {
-		return nil
+		return backup.Result{}, nil
 	}
-	if err := checkSpace(s.o.Dir, s.sel); err != nil {
-		return err
+	if !bo.IgnoreSpace {
+		// A free figure that cannot be read does not stop the backup.
+		if need, free, err := s.Space(); err == nil && need > free {
+			return backup.Result{}, fmt.Errorf("the backups and named files need about %s and the disk has %s free", human(need), human(free))
+		}
 	}
 	if err := addPins(m, s.sel); err != nil {
-		return err
+		return backup.Result{}, err
 	}
 	res, err := runStage(ctx, s.o, m, s.sel, s.clients, s.node, s.out)
 	if err != nil {
-		return err
+		return res, err
 	}
 	s.bres = &res
-	return nil
+	return res, nil
 }
 
 // NameFiles writes the files under media/ named by fingerprint, and the
@@ -388,7 +475,7 @@ func (s *Session) NameFiles(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	nf := &namer{dir: s.o.Dir, m: m, p: s.p, checks: s.checks, sel: s.sel, web: s.o.Web && !s.o.CheckOnly, maxSize: s.o.MaxSize, out: s.out}
+	nf := &namer{dir: s.o.Dir, m: m, p: s.p, checks: s.checks, sel: s.sel, web: s.o.Web && !s.o.CheckOnly, out: s.out}
 	rows, err := nf.run(ctx)
 	if err != nil {
 		return err
@@ -401,7 +488,7 @@ func (s *Session) NameFiles(ctx context.Context) error {
 }
 
 // Report writes report.txt and returns its text, with the next steps in the
-// words of adv.
+// words of adv; empty fields of adv take the command's words.
 func (s *Session) Report(adv Advice) (string, error) {
 	if s.sel == nil {
 		return "", errors.New("the files have not been named")

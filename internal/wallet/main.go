@@ -1,7 +1,8 @@
 // Package wallet lists the tokens a Cardano wallet or policy holds, reads
-// their metadata through Koios, and reports which files that metadata points
-// at and in what form. It downloads no content, pins nothing and writes
-// nothing but its own output.
+// their metadata through Koios, checks which files that metadata points at
+// can be found on IPFS, and backs those files up as verified CARs and named
+// files in a working folder. The steps are a Session; Main is the walletscan
+// command over them.
 //
 // Addresses come from the command line or, one or more per line, from
 // standard input. What is typed is never printed back: an entry that is not

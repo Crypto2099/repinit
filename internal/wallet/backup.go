@@ -74,12 +74,8 @@ type Options struct {
 	In, Dir      string
 	Gateways     []string
 	Router       string
-	Kubo         string
-	MaxSize      int64
-	Other        string
 	Concurrency  int
 	CheckWorkers int
-	Recheck      bool
 	CheckOnly    bool
 	Web          bool
 	IdleFound    time.Duration
@@ -124,6 +120,8 @@ type btarget struct {
 	// only references outside image, files and logo name is listed.
 	asked bool
 	other bool
+	// base says some reference to it is an image, file or logo.
+	base bool
 }
 
 type bplan struct {
@@ -271,7 +269,7 @@ func buildPlan(records []record, other func(key string) bool) *bplan {
 						t.asked, r.chosen = true, true
 					}
 				} else {
-					t.asked = true
+					t.asked, t.base = true, true
 				}
 			}
 			p.refs = append(p.refs, r)
@@ -393,9 +391,9 @@ func backupMain(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	o := Options{
-		In: *in, Dir: *dir, Kubo: *kuboAddr, Other: *other,
+		In: *in, Dir: *dir,
 		Concurrency: max(*conc, 1), CheckWorkers: max(*workers, 1),
-		Recheck: *recheck, CheckOnly: *checkOnly, Web: *web,
+		CheckOnly: *checkOnly, Web: *web,
 		IdleFound: 30 * time.Second, IdleNobody: 15 * time.Second,
 	}
 	if *router != "none" && *router != "" {
@@ -406,27 +404,36 @@ func backupMain(args []string, stdout, stderr io.Writer) int {
 			o.Gateways = append(o.Gateways, strings.TrimRight(g, "/"))
 		}
 	}
-	if len(o.Gateways) == 0 && o.Kubo == "" {
+	cf := cmdFlags{kubo: *kuboAddr, other: *other, recheck: *recheck}
+	if len(o.Gateways) == 0 && cf.kubo == "" {
 		fmt.Fprintln(stderr, "Give at least one gateway or -kubo.")
 		return 2
 	}
 	var err error
-	if o.MaxSize, err = parseSize(*maxSize); err != nil {
+	if cf.maxSize, err = parseSize(*maxSize); err != nil {
 		fmt.Fprintln(stderr, "-max-size takes a size such as 100MB.")
 		return 2
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := runBackup(ctx, o, stdout); err != nil {
+	if err := runBackup(ctx, o, cf, stdout); err != nil {
 		fmt.Fprintln(stderr, "Stopped:", err)
 		return 1
 	}
 	return 0
 }
 
-func runBackup(ctx context.Context, o Options, out io.Writer) error {
-	s, err := OpenSession(o, out)
+// cmdFlags are the command's flags that a session takes one step at a time.
+type cmdFlags struct {
+	kubo    string
+	other   string
+	recheck bool
+	maxSize int64
+}
+
+func runBackup(ctx context.Context, o Options, cf cmdFlags, out io.Writer) error {
+	s, err := OpenSession(o, out, nil)
 	if err != nil {
 		return err
 	}
@@ -434,19 +441,29 @@ func runBackup(ctx context.Context, o Options, out io.Writer) error {
 	if _, err := s.ReadScan(); err != nil {
 		return err
 	}
-	if err := s.Check(ctx); err != nil {
+	choose, err := otherChoice(cf.other)
+	if err != nil {
 		return err
 	}
-	if _, err := s.Select(ctx); err != nil {
+	var node *kubo.Client
+	if cf.kubo != "" {
+		if node, err = kubo.New(cf.kubo); err != nil {
+			return fmt.Errorf("-kubo: %w", err)
+		}
+	}
+	if err := s.Check(ctx, CheckOptions{Node: node, Recheck: cf.recheck}); err != nil {
 		return err
 	}
-	if err := s.Backup(ctx); err != nil {
+	if _, err := s.Select(ctx, Choices{Cap: cf.maxSize, OtherCap: cf.maxSize, Other: choose}); err != nil {
+		return err
+	}
+	if _, err := s.Backup(ctx, BackupOptions{}); err != nil {
 		return err
 	}
 	if err := s.NameFiles(ctx); err != nil {
 		return err
 	}
-	rep, err := s.Report(CommandAdvice)
+	rep, err := s.Report(commandAdvice())
 	if err != nil {
 		return err
 	}
@@ -464,6 +481,18 @@ type selection struct {
 	// backup lists the distinct CIDs to back up, in the order first met,
 	// with the DAG size the root block declares.
 	backup []pinPlan
+	// cap and otherCap are the size limits, in bytes, of content named by
+	// an image, file or logo and of content only named elsewhere; 0 sets no
+	// limit.
+	cap, otherCap int64
+}
+
+// capFor is the size limit of what reference r names.
+func (s *selection) capFor(r bref) int64 {
+	if r.role == roleOther {
+		return s.otherCap
+	}
+	return s.cap
 }
 
 type pinPlan struct {
@@ -481,8 +510,17 @@ const (
 	selNotFile  = "not a file or folder"
 )
 
-func selectTargets(p *bplan, checks map[string]*checkRec, maxSize int64) *selection {
-	s := &selection{state: map[string]string{}, end: map[string]string{}}
+// limit is the size limit that applies to target t: the other limit only
+// when nothing but references outside image, files and logo name it.
+func limit(t *btarget, capBase, capOther int64) int64 {
+	if t.other && !t.base {
+		return capOther
+	}
+	return capBase
+}
+
+func selectTargets(p *bplan, checks map[string]*checkRec, capBase, capOther int64) *selection {
+	s := &selection{state: map[string]string{}, end: map[string]string{}, cap: capBase, otherCap: capOther}
 	seen := map[string]bool{}
 	for _, t := range p.targets {
 		r := checks[t.Key]
@@ -508,7 +546,7 @@ func selectTargets(p *bplan, checks map[string]*checkRec, maxSize int64) *select
 			s.state[t.Key] = selListed
 		case r.Kind != "file" && r.Kind != "directory" && r.Kind != "directory, sharded":
 			s.state[t.Key] = selNotFile
-		case maxSize > 0 && r.DAGBytes > uint64(maxSize):
+		case limit(t, capBase, capOther) > 0 && r.DAGBytes > uint64(limit(t, capBase, capOther)):
 			s.state[t.Key] = selTooLarge
 		default:
 			s.state[t.Key] = selBackup
@@ -521,14 +559,14 @@ func selectTargets(p *bplan, checks map[string]*checkRec, maxSize int64) *select
 	return s
 }
 
-func printSelection(out io.Writer, s *selection, o Options) {
+func printSelection(out io.Writer, s *selection) {
 	counts := map[string]int{}
 	for _, v := range s.state {
 		counts[v]++
 	}
 	var total int64
 	for _, b := range s.backup {
-		total += b.Size
+		total = addSat(total, b.Size)
 	}
 	fmt.Fprintf(out, "\nTo back up: %d distinct CIDs, %s by their root blocks.\n", len(s.backup), human(total))
 	keys := make([]string, 0, len(counts))
@@ -539,28 +577,43 @@ func printSelection(out io.Writer, s *selection, o Options) {
 	for _, k := range keys {
 		fmt.Fprintf(out, "  targets %s: %d\n", k, counts[k])
 	}
-	if o.MaxSize > 0 {
-		fmt.Fprintf(out, "Content over %s is left out and listed in %s and %s.\n", human(o.MaxSize), indexName, reportName)
+	if s.cap > 0 {
+		fmt.Fprintf(out, "Content over %s is left out and listed in %s and %s.\n", human(s.cap), indexName, reportName)
+	}
+	if s.otherCap > 0 && s.otherCap != s.cap {
+		fmt.Fprintf(out, "Content only named outside image, files and logo is left out over %s.\n", human(s.otherCap))
 	}
 }
 
-func checkSpace(dir string, s *selection) error {
-	var need int64
+// addSat adds two sizes and stops at the largest size instead of wrapping.
+func addSat(a, b int64) int64 {
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+// satSize converts a declared size to int64, stopping at the largest.
+func satSize(u uint64) int64 { return int64(min(u, math.MaxInt64)) }
+
+// spaceNeeded says how much disk the selection still needs in dir, counting
+// the named files as much again as the CARs, and how much is free. A free
+// figure that cannot be read is an error.
+func spaceNeeded(dir string, s *selection) (need, free int64, err error) {
 	for _, b := range s.backup {
 		if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(manifest.CARPath(b.CID)))); err == nil {
 			continue
 		}
-		need += b.Size
+		need = addSat(need, b.Size)
 	}
-	free, err := diskfree.Free(dir)
+	f, err := diskfree.Free(dir)
 	if err != nil {
-		return nil
+		return 0, 0, err
 	}
-	// The named files take as much again as the CARs.
-	if need*2 > int64(free) {
-		return fmt.Errorf("the backups and named files need about %s and the disk has %s free", human(need*2), human(int64(free)))
+	if need > math.MaxInt64/2 {
+		need = math.MaxInt64 / 2
 	}
-	return nil
+	return need * 2, int64(min(f, math.MaxInt64)), nil
 }
 
 // addPins puts every CID to back up into the backup stage's manifest, in
@@ -597,6 +650,15 @@ func addPins(m *manifest.Manifest, s *selection) error {
 // runStage backs up this run's selection only: pins an earlier run added
 // under other choices (-other, a higher -max-size) are left as they are.
 // No CID is accepted past -max-size, whatever its root block declared.
+// maxBytes is the bound on one CID's download: the larger of the two limits,
+// or none if either is none.
+func maxBytes(s *selection) int64 {
+	if s.cap <= 0 || s.otherCap <= 0 {
+		return 0
+	}
+	return max(s.cap, s.otherCap)
+}
+
 func runStage(ctx context.Context, o Options, m *manifest.Manifest, sel *selection, clients []*gateway.Client, node *kubo.Client, out io.Writer) (backup.Result, error) {
 	sources := []backup.Source{localSource{dir: filepath.Join(o.Dir, blocksDirName)}}
 	for _, g := range clients {
@@ -614,15 +676,19 @@ func runStage(ctx context.Context, o Options, m *manifest.Manifest, sel *selecti
 		onEvent = func(e backup.Event) { showBackupEvent(out, e) }
 	}
 	started := time.Now()
+	quiet := o.OnEvent != nil
 	res, err := backup.Run(ctx, m, backup.Config{
 		Sources:       sources,
 		Concurrency:   o.Concurrency,
 		SetAsideAfter: 5,
 		Select:        func(p *manifest.Pin) bool { return chosen[p.CID] },
-		MaxBytes:      max(o.MaxSize, 0),
+		MaxBytes:      maxBytes(sel),
 		Reverify:      o.Reverify,
 		OnEvent:       onEvent,
 	})
+	if quiet {
+		return res, err
+	}
 	fmt.Fprintf(out, "Backup: %d already done, %d backed up, %d failed, %d not reached, in %s.\n",
 		res.AlreadyDone, res.BackedUp, res.Failed, res.Remaining, time.Since(started).Round(time.Second))
 	if res.Stopped != nil {
