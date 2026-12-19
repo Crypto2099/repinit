@@ -501,6 +501,9 @@ type selection struct {
 	// back up, by canonical CID: the limit of the references that chose it,
 	// the larger when both kinds did, and none (0) when either has none.
 	limitOf map[string]int64
+	// bigger marks the targets, by key, left out because an earlier run
+	// found the content larger than its first block said.
+	bigger map[string]bool
 }
 
 // capFor is the size limit of what reference r names.

@@ -19,6 +19,7 @@ import (
 	"github.com/ipfs/go-cid"
 
 	"github.com/crypto2099/repinit/internal/backup"
+	"github.com/crypto2099/repinit/internal/carfile"
 	"github.com/crypto2099/repinit/internal/fsutil"
 	"github.com/crypto2099/repinit/internal/gateway"
 	"github.com/crypto2099/repinit/internal/koios"
@@ -386,6 +387,7 @@ func (s *Session) SummarizeFor(limit, maxFile int64) CheckSummary {
 		return c
 	}
 	sel := selectTargetsMax(s.p, s.checks, limit, limit, maxFile)
+	s.leaveOutBigger(sel, limit, limit, maxFile)
 	c.Targets = len(s.p.targets)
 	for _, t := range s.p.targets {
 		r := s.checks[t.Key]
@@ -405,7 +407,11 @@ func (s *Session) SummarizeFor(limit, maxFile int64) CheckSummary {
 		switch sel.state[t.Key] {
 		case selTooLarge:
 			c.OverLimit++
-			c.OverLimitBytes = addSat(c.OverLimitBytes, satSize(r.DAGBytes))
+			size := r.DAGBytes
+			if sel.bigger[t.Key] && limit > 0 && size <= uint64(limit) {
+				size = uint64(limit) + 1
+			}
+			c.OverLimitBytes = addSat(c.OverLimitBytes, satSize(size))
 		case selTooBig:
 			c.OverDrive++
 			c.OverDriveBytes = addSat(c.OverDriveBytes, satSize(r.DAGBytes))
@@ -420,6 +426,65 @@ func (s *Session) SummarizeFor(limit, maxFile int64) CheckSummary {
 		}
 	}
 	return c
+}
+
+// leaveOutBigger leaves out the content an earlier run stopped on because it
+// was larger than its first block said: asking for it again under the same
+// limit would download the same bytes and stop at the same place. It is
+// taken again when the limit is lifted.
+func (s *Session) leaveOutBigger(sel *selection, capBase, capOther, maxFile int64) {
+	m, err := s.manifest()
+	if err != nil {
+		return
+	}
+	bigger := map[string]bool{}
+	m.View(func(m *manifest.Manifest) {
+		for _, p := range m.Pins {
+			if p.Backup == nil || p.Backup.Status == manifest.BackupOK {
+				continue
+			}
+			for _, a := range p.Backup.Attempts {
+				if strings.Contains(a.Error, carfile.ErrSpoolFull.Error()) {
+					if c, err := cid.Decode(p.CID); err == nil {
+						bigger[canonical(c)] = true
+					}
+				}
+			}
+		}
+	})
+	if len(bigger) == 0 {
+		return
+	}
+	sel.bigger = map[string]bool{}
+	for _, t := range s.p.targets {
+		if sel.state[t.Key] != selBackup || !bigger[sel.end[t.Key]] {
+			continue
+		}
+		switch {
+		case limit(t, capBase, capOther) > 0:
+			sel.state[t.Key] = selTooLarge
+		case maxFile > 0:
+			sel.state[t.Key] = selTooBig
+		default:
+			continue
+		}
+		sel.bigger[t.Key] = true
+	}
+	keep := map[string]bool{}
+	for _, t := range s.p.targets {
+		if sel.state[t.Key] == selBackup {
+			keep[sel.end[t.Key]] = true
+		}
+	}
+	kept := sel.backup[:0]
+	for _, b := range sel.backup {
+		if c, err := cid.Decode(b.CID); err == nil && keep[canonical(c)] {
+			kept = append(kept, b)
+		} else {
+			delete(sel.limitOf, canonical(c))
+		}
+	}
+	sel.backup = kept
 }
 
 // Select decides what to back up from the check and the user's choices,
@@ -462,6 +527,7 @@ func (s *Session) Select(ctx context.Context, ch Choices) (Selection, error) {
 	s.p = buildPlan(s.records, other)
 	s.rows, s.bres = nil, nil
 	s.sel = selectTargetsMax(s.p, s.checks, ch.Cap, ch.OtherCap, ch.MaxFile)
+	s.leaveOutBigger(s.sel, ch.Cap, ch.OtherCap, ch.MaxFile)
 	printSelection(s.out, s.sel)
 	if err := writeOthers(s.o.Dir, s.p, s.checks); err != nil {
 		return Selection{}, err

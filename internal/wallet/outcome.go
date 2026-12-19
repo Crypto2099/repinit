@@ -80,6 +80,9 @@ type Outcome struct {
 	// Web and Arweave count the references to the web and to Arweave,
 	// which are listed but not fetched.
 	Web, Arweave int
+	// Bigger counts the files an earlier run found larger than their first
+	// block said and left out.
+	Bigger int
 }
 
 func runOutcome(p *bplan, rows []indexRow) Outcome {
@@ -136,6 +139,8 @@ func runOutcome(p *bplan, rows []indexRow) Outcome {
 			add("failed", i, r)
 		case st == stNotBacked:
 			add("notyet", i, r)
+		case strings.HasPrefix(st, stBigger) && !strings.Contains(st, "format of this drive"):
+			add("bigger", i, r)
 		case strings.HasPrefix(st, "left out"):
 			add("leftout", i, r)
 			if strings.Contains(st, "too large for the format") {
@@ -174,6 +179,7 @@ func runOutcome(p *bplan, rows []indexRow) Outcome {
 	o.NotFound, o.NotAnswered, o.PathNot, o.Failed, o.NotYet = n("notfound"), n("notanswered"), n("pathnot"), n("failed"), n("notyet")
 	o.LeftOut, o.DriveFull, o.Listed = n("leftout"), n("drive"), n("listed")
 	o.Web, o.Arweave = n("web"), n("arweave")
+	o.Bigger = n("bigger")
 	return o
 }
 
@@ -239,6 +245,10 @@ func writeAdvice(b *strings.Builder, o Outcome) {
 		fmt.Sprintf("Pointing into a folder that has no file of the name the token gives: %s. The folder", files(o.PathNot)),
 		"was found, so running again will not change this. index.csv lists them. Ask the people",
 		"behind the project.")
+	say(o.Bigger,
+		fmt.Sprintf("Larger than the file's first block says: %s. An earlier run stopped them at the", files(o.Bigger)),
+		"size limit. To save them, run the program again with the same folder and answer yes to",
+		"the question about large files.")
 	say(o.LeftOut-o.DriveFull,
 		fmt.Sprintf("Left out because of their size: %s. Run the program again with the same folder", files(o.LeftOut-o.DriveFull)),
 		"and answer yes to the question about large files. For downloads and print files, answer",

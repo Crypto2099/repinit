@@ -239,7 +239,8 @@ func (t *tokenRun) check(ctx context.Context) error {
 		wait := time.Duration(sum.NotFound) * 15 * time.Second * time.Duration(max(1, len(t.gateways()))) / checkWorkers
 		wait = max(wait, t.checkEstimate(sum.NotFound))
 		var err error
-		recheck, err = u.YesNo(fmt.Sprintf("Last time %s not found anywhere. Look for %s again? This takes about %s.", nFiles(sum.NotFound)+pick(sum.NotFound, " was", " were"), pick(sum.NotFound, "it", "them"), approxDuration(wait)), false)
+		u.Say("Last time %s not found anywhere. This takes about %s.", nFiles(sum.NotFound)+pick(sum.NotFound, " was", " were"), approxDuration(wait))
+		recheck, err = u.YesNo(fmt.Sprintf("Look for %s again?", pick(sum.NotFound, "it", "them")), false)
 		if err != nil {
 			return err
 		}
@@ -354,44 +355,40 @@ func (t *tokenRun) choose(ctx context.Context) error {
 	// References outside image, files and logo.
 	other := func(string) bool { return false }
 	otherCap := int64(bigFile)
+	var err error
 	switch {
 	case t.opt.Other != "":
-		f, err := wallet.OtherChoice(t.opt.Other)
+		var f func(string) bool
+		f, err = wallet.OtherChoice(t.opt.Other)
 		if err != nil {
 			u.Say("Cannot read the references to save: %v", err)
 			return err
 		}
 		other = f
-		if big && t.opt.Other != "none" {
-			otherCap = 0
+		if t.opt.Other != "none" {
+			if big {
+				otherCap = 0
+			} else if sum.OtherOver > 0 {
+				// -other answers only whether to save these files; their
+				// size is still asked about.
+				if otherCap, err = t.askOtherOver(sum); err != nil {
+					return err
+				}
+			}
 		}
 	case sum.OtherFound > 0:
 		n, size := sum.OtherFound, sum.OtherBytes
-		note := ""
 		if !big && sum.OtherOver > 0 {
 			n, size = n-sum.OtherOver, size-sum.OtherOverBytes
-			note = fmt.Sprintf(" (%s over 100 MB and stays out unless you say otherwise)", thousands(sum.OtherOver)+pick(sum.OtherOver, " more is", " more are"))
-		}
-		if n == 0 && !big && sum.OtherOver > 0 {
-			// Everything outside image, files and logo is over 100 MB.
-			u.Blank()
-			u.Say("%s named by something other than a token's image, files or logo, such as", thousands(sum.OtherOver)+pick(sum.OtherOver, " file is", " files are"))
-			u.Say("downloads, print files and source files, and %s over 100 MB: %s in all.", pick(sum.OtherOver, "it is", "they are"), humanBytes(sum.OtherOverBytes))
-			u.Say("others.csv lists every one of them.")
-			yes, err := u.YesNo("Save them?", false)
-			if err != nil {
-				return err
-			}
-			if yes {
-				other = func(string) bool { return true }
-				otherCap = 0
-			}
 		}
 		if n > 0 {
 			u.Blank()
-			u.Say("%s named by something other than a token's image, files or logo, such as", thousands(n)+pick(n, " more file is", " more files are"))
-			u.Say("downloads, print files and source files: %s in all%s. others.csv lists", humanBytes(size), note)
-			u.Say("every one of them.")
+			u.Say("%s named by something other than a token's image, files or logo,", thousands(n)+pick(n, " more file is", " more files are"))
+			u.Say("such as downloads, print files and source files: %s in all. others.csv", humanBytes(size))
+			u.Say("lists every one of them.")
+			if !big && sum.OtherOver > 0 {
+				u.Say("%s over 100 MB, so %s asked about after this.", thousands(sum.OtherOver)+pick(sum.OtherOver, " more file is", " more files are"), pick(sum.OtherOver, "it is", "they are"))
+			}
 			yes, err := u.YesNo("Save them?", false)
 			if err != nil {
 				return err
@@ -401,15 +398,22 @@ func (t *tokenRun) choose(ctx context.Context) error {
 				if big {
 					otherCap = 0
 				} else if sum.OtherOver > 0 {
-					u.Say("%s over 100 MB, %s in all.", thousands(sum.OtherOver)+pick(sum.OtherOver, " of them is", " of them are"), humanBytes(sum.OtherOverBytes))
-					more, err := u.YesNo("Save those too?", false)
-					if err != nil {
+					if otherCap, err = t.askOtherOver(sum); err != nil {
 						return err
 					}
-					if more {
-						otherCap = 0
-					}
 				}
+			}
+		} else if !big && sum.OtherOver > 0 {
+			// Everything outside image, files and logo is over 100 MB.
+			u.Blank()
+			u.Say("%s named by something other than a token's image, files or logo,", thousands(sum.OtherOver)+pick(sum.OtherOver, " file is", " files are"))
+			u.Say("such as downloads, print files and source files, and over 100 MB.")
+			u.Say("others.csv lists every one of them.")
+			if otherCap, err = t.askOtherOver(sum); err != nil {
+				return err
+			}
+			if otherCap == 0 {
+				other = func(string) bool { return true }
 			}
 		}
 	}
@@ -569,6 +573,12 @@ func (t *tokenRun) report() {
 		u.Say("Not saved this time: %s (a gateway was busy or a transfer broke off). Run", nFiles(n))
 		u.Say("the program again with the same folder; it asks again for these only.")
 	}
+	if n := o.Bigger; n > 0 {
+		u.Blank()
+		u.Say("Larger than the file's first block says: %s. An earlier run stopped them at the", nFiles(n))
+		u.Say("size limit. Run the program again and answer yes to the question about large")
+		u.Say("files to save them.")
+	}
 	if n := o.LeftOut - o.DriveFull; n > 0 {
 		u.Blank()
 		u.Say("Left out for their size: %s. Run the program again and answer yes to the", nFiles(n))
@@ -600,4 +610,24 @@ func (t *tokenRun) report() {
 	u.Say("  report.txt the full report, with what you can do about each file not saved")
 	u.Say("Keep the backup folder. Its cars folder holds the original IPFS blocks of every file,")
 	u.Say("which a later version of this program can pin on a service for you.")
+}
+
+// askOtherOver asks whether to save the references outside image, files and
+// logo that are over 100 MB, and returns the cap that answer gives them.
+func (t *tokenRun) askOtherOver(sum wallet.CheckSummary) (int64, error) {
+	u := t.u
+	n := sum.OtherOver
+	if n == 1 {
+		u.Say("The 1 file over 100 MB is %s.", humanBytes(sum.OtherOverBytes))
+	} else {
+		u.Say("The %s files over 100 MB are %s in all.", thousands(n), humanBytes(sum.OtherOverBytes))
+	}
+	yes, err := u.YesNo("Save "+pick(n, "it", "them")+" too?", false)
+	if err != nil {
+		return int64(bigFile), err
+	}
+	if yes {
+		return 0, nil
+	}
+	return int64(bigFile), nil
 }

@@ -58,7 +58,7 @@ func TestWalletFlowOffersADownloadOver100MBWhenNothingElseIsLarge(t *testing.T) 
 			want = "To save: 2 files,"
 		}
 		out, _ := runFlow(t, w.options(t, t.TempDir()), consent+answer)
-		need(t, out, "1 file is named by something other than a token's image, files or logo", "over 100 MB: 150.0 MB in all", "Save them? [y/N]", want)
+		need(t, out, "1 file is named by something other than a token's image, files or logo,", "The 1 file over 100 MB is 150.0 MB.", "Save it too? [y/N]", want)
 		if strings.Contains(out, "Save them too?") {
 			t.Errorf("the question about large images was asked:\n%s", out)
 		}
@@ -197,5 +197,24 @@ func TestWalletFlowRerunCountsWhatTheFirstRunSaved(t *testing.T) {
 	idx, _ := os.ReadFile(filepath.Join(dir, "index.csv"))
 	if strings.Contains(string(rep), "Named by something other than") || strings.Contains(string(idx), "listed for you to decide") {
 		t.Errorf("report or index.csv list saved files as undecided:\n%s\n%s", rep, idx)
+	}
+}
+
+// -other answers only whether the references outside image, files and logo
+// are saved; the ones over 100 MB are still asked about.
+func TestWalletFlowOtherFlagStillAsksAboutFilesOver100MB(t *testing.T) {
+	for _, tc := range []struct{ answer, want string }{{"n\n", "To save: 1 file,"}, {"y\n", "To save: 2 files,"}} {
+		d := testutil.NewMemDAG()
+		c := map[string]cid.Cid{
+			"p":   testutil.ImportFile(t, d, png(1, 2000), testutil.KuboDefault),
+			"big": declaredFile(t, d, 150_000_000),
+		}
+		w := customWallet(t, c, d, map[string]string{
+			"T1": fmt.Sprintf(`{"name":"T1","image":"ipfs://%s","animation_url":"ipfs://%s"}`, c["p"], c["big"]),
+		})
+		opt := w.options(t, t.TempDir())
+		opt.Other = "all"
+		out, _ := runFlow(t, opt, consent+tc.answer)
+		need(t, out, "The 1 file over 100 MB is 150.0 MB.", "Save it too? [y/N]", tc.want)
 	}
 }

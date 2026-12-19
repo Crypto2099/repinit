@@ -47,6 +47,7 @@ const (
 	stUnreadable  = "reference could not be read"
 	stNoName      = "fingerprint differs from Koios's: not named"
 	stBackupFail  = "backup failed"
+	stBigger      = "left out: larger than its first block says"
 	stNotBacked   = "not backed up yet"
 	stNotRead     = "backed up, but the file could not be read"
 )
@@ -218,6 +219,14 @@ func (n *namer) one(ctx context.Context, r bref, row *indexRow, base string, ima
 		if chk.Routing != nil {
 			row.Note = announcedBy(*chk.Routing)
 		}
+	}
+	if n.sel.bigger[r.key] && (state == selTooLarge || state == selTooBig) {
+		if state == selTooBig {
+			row.Status = stBigger + ": too large for the format of this drive"
+		} else {
+			row.Status = stBigger + fmt.Sprintf(": an earlier run stopped at the %s limit", human(n.sel.capFor(r)))
+		}
+		return
 	}
 	switch state {
 	case selBackup:

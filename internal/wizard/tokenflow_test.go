@@ -222,7 +222,7 @@ func TestWalletFlowFromTheAddressToTheReportAndAgain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second run: %v\n%s", err, out)
 	}
-	need(t, out, "Continue with it? [Y/n]", "Scan the wallet again", "Last time 1 file was not found anywhere. Look for it again?", "All 6 files were checked on an earlier run.", "are already saved on this computer", "Report")
+	need(t, out, "Continue with it? [Y/n]", "Scan the wallet again", "Look for it again?", "All 6 files were checked on an earlier run.", "are already saved on this computer", "Report")
 	if n := koiosRequests(w.koios); n != asked {
 		t.Errorf("the second run sent %d requests to Koios", n-asked)
 	}

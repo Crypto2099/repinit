@@ -11,6 +11,7 @@ import (
 
 	"github.com/ipfs/go-cid"
 
+	"github.com/crypto2099/repinit/internal/manifest"
 	"github.com/crypto2099/repinit/internal/testutil"
 )
 
@@ -180,5 +181,48 @@ func TestSameContentAsTheImageCountsAsSavedForItsToken(t *testing.T) {
 	o := runOutcome(p, rows)
 	if o.Every != 1 || o.Some != 0 || o.None != 1 || o.Same != 1 {
 		t.Errorf("outcome %+v", o)
+	}
+}
+
+// Content an earlier run stopped on because it was larger than its first
+// block said is left out under the same limit, says so truthfully, is not
+// counted as a transfer to try again, and is taken again once the limit is
+// lifted.
+func TestContentLargerThanItsFirstBlockSaysIsToldSo(t *testing.T) {
+	root, _ := cid.Decode(testutil.CidV0)
+	tg := &btarget{Key: canonical(root), Root: root, asked: true, base: true}
+	checks := map[string]*checkRec{tg.Key: {Key: tg.Key, Found: true, End: root.String(), Kind: "file", DAGBytes: 1 << 20}}
+	p := &bplan{targets: []*btarget{tg}, records: []record{{Fingerprint: fp(1)}},
+		refs: []bref{{asset: 0, role: roleImage, class: "ipfs", key: tg.Key, written: root.String()}}}
+	m, err := manifest.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Add(&manifest.Pin{CID: root.String(), Backup: &manifest.Backup{Status: manifest.BackupFailed,
+		Attempts: []manifest.Attempt{{Source: "gateway", Error: "more data than this CID should need (over 1048576 bytes)"}}}})
+	s := &Session{p: p, checks: checks, m: m}
+	sum := s.SummarizeFor(100_000_000, 0)
+	if sum.OverLimit != 1 || sum.OverLimitBytes <= 100_000_000 {
+		t.Errorf("summary %+v", sum)
+	}
+	sel := selectTargetsMax(p, checks, 100_000_000, 100_000_000, 0)
+	s.leaveOutBigger(sel, 100_000_000, 100_000_000, 0)
+	if sel.state[tg.Key] != selTooLarge || len(sel.backup) != 0 || len(sel.limitOf) != 0 {
+		t.Errorf("under the limit: %+v", sel)
+	}
+	n := &namer{p: p, checks: checks, sel: sel, m: m, dir: t.TempDir()}
+	var row indexRow
+	n.one(context.Background(), p.refs[0], &row, "", savedImage{})
+	if !strings.HasPrefix(row.Status, stBigger) {
+		t.Errorf("row status %q", row.Status)
+	}
+	o := runOutcome(p, []indexRow{row})
+	if o.Bigger != 1 || o.NotYet+o.Failed+o.NotAnswered != 0 {
+		t.Errorf("outcome %+v", o)
+	}
+	sel = selectTargetsMax(p, checks, 0, 0, 0)
+	s.leaveOutBigger(sel, 0, 0, 0)
+	if sel.state[tg.Key] != selBackup || len(sel.backup) != 1 {
+		t.Errorf("without a limit: %+v", sel)
 	}
 }
