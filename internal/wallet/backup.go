@@ -491,6 +491,10 @@ type selection struct {
 	// an image, file or logo and of content only named elsewhere; 0 sets no
 	// limit.
 	cap, otherCap int64
+	// limitOf is the most bytes the backup accepts for each distinct CID to
+	// back up, by canonical CID: the limit of the references that chose it,
+	// the larger when both kinds did, and none (0) when either has none.
+	limitOf map[string]int64
 }
 
 // capFor is the size limit of what reference r names.
@@ -526,7 +530,7 @@ func limit(t *btarget, capBase, capOther int64) int64 {
 }
 
 func selectTargets(p *bplan, checks map[string]*checkRec, capBase, capOther int64) *selection {
-	s := &selection{state: map[string]string{}, end: map[string]string{}, cap: capBase, otherCap: capOther}
+	s := &selection{state: map[string]string{}, end: map[string]string{}, cap: capBase, otherCap: capOther, limitOf: map[string]int64{}}
 	seen := map[string]bool{}
 	for _, t := range p.targets {
 		r := checks[t.Key]
@@ -556,6 +560,14 @@ func selectTargets(p *bplan, checks map[string]*checkRec, capBase, capOther int6
 			s.state[t.Key] = selTooLarge
 		default:
 			s.state[t.Key] = selBackup
+			l := limit(t, capBase, capOther)
+			if prev, ok := s.limitOf[canonical(end)]; !ok {
+				s.limitOf[canonical(end)] = l
+			} else if prev == 0 || l == 0 {
+				s.limitOf[canonical(end)] = 0
+			} else {
+				s.limitOf[canonical(end)] = max(prev, l)
+			}
 			if !seen[canonical(end)] {
 				seen[canonical(end)] = true
 				s.backup = append(s.backup, pinPlan{CID: r.End, Size: int64(min(r.DAGBytes, math.MaxInt64))})
@@ -653,18 +665,22 @@ func addPins(m *manifest.Manifest, s *selection) error {
 	})
 }
 
-// maxBytes is the bound on one CID's download: the larger of the two limits,
-// or none if either is none.
-func maxBytes(s *selection) int64 {
-	if s.cap <= 0 || s.otherCap <= 0 {
-		return 0
+// limitFor is the bound on one pin's download: the limit of the
+// references that chose its CID.
+func limitFor(s *selection) func(*manifest.Pin) int64 {
+	return func(p *manifest.Pin) int64 {
+		c, err := cid.Decode(p.CID)
+		if err != nil {
+			return 0
+		}
+		return s.limitOf[canonical(c)]
 	}
-	return max(s.cap, s.otherCap)
 }
 
 // runStage backs up this run's selection only: pins an earlier run added
 // under other choices (-other, a higher -max-size) are left as they are.
-// No CID is accepted past -max-size, whatever its root block declared.
+// No CID is accepted past the limit of the references that chose it,
+// whatever its root block declared.
 func runStage(ctx context.Context, o Options, m *manifest.Manifest, sel *selection, clients []*gateway.Client, node *kubo.Client, out io.Writer) (backup.Result, error) {
 	sources := []backup.Source{localSource{dir: filepath.Join(o.Dir, blocksDirName)}}
 	for _, g := range clients {
@@ -688,7 +704,8 @@ func runStage(ctx context.Context, o Options, m *manifest.Manifest, sel *selecti
 		Concurrency:   o.Concurrency,
 		SetAsideAfter: 5,
 		Select:        func(p *manifest.Pin) bool { return chosen[p.CID] },
-		MaxBytes:      maxBytes(sel),
+		Limit:         limitFor(sel),
+		Resume:        true,
 		Reverify:      o.Reverify,
 		OnEvent:       onEvent,
 	})
