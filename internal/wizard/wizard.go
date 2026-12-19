@@ -75,6 +75,9 @@ type Options struct {
 	Router string
 	// Now, if set, replaces the clock, for tests.
 	Now func() time.Time
+	// FastGateways takes the pause between requests out of every gateway
+	// client, for tests.
+	FastGateways bool
 }
 
 // LogFileName is the log's name inside the working folder.
@@ -275,6 +278,7 @@ func runBackup(ctx context.Context, u *UI, m *manifest.Manifest, opt Options, so
 		Concurrency:   opt.Concurrency,
 		SetAsideAfter: opt.SetAsideAfter,
 		Reverify:      opt.Reverify,
+		Resume:        true,
 		OnEvent:       func(e backup.Event) { showEvent(u, e, logger, notes) },
 	})
 	if err != nil {
@@ -771,7 +775,11 @@ func buildSources(opt Options, kc *kubo.Client, bf *blockfrost.Client) []backup.
 		gws = gateway.Default
 	}
 	for _, g := range gws {
-		out = append(out, backup.GatewaySource{G: gateway.New(g)})
+		c := gateway.New(g)
+		if opt.FastGateways {
+			c.Pace, c.Backoff = 0, 0
+		}
+		out = append(out, backup.GatewaySource{G: c})
 	}
 	if kc != nil {
 		out = append(out, backup.KuboSource{K: kc})
