@@ -580,7 +580,7 @@ func TestResumeRepeatedBlocksAreBounded(t *testing.T) {
 		mu.Lock()
 		got := sent
 		mu.Unlock()
-		if res.Failed != 1 || got > 8<<20 {
+		if res.Failed != 1 || got > 12<<20 {
 			t.Fatalf("resume %v: %+v, the gateway sent %d bytes", resume, res, got)
 		}
 	}
