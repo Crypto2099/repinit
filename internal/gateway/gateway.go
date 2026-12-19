@@ -26,15 +26,15 @@ import (
 // Default is the gateway list used when the user gives none. No single
 // gateway is depended on, and one that keeps failing is set aside during a
 // run. ipfs.io and dweb.link are left out because they redirect CAR requests
-// to trustless-gateway.link, so listing them would only ask the same service
-// three times. As checked on 2026-12-04: trustless-gateway.link answered
-// with Cloudflare errors (HTTP 521 and 526), and the other two returned
-// verified CARs. 4everland.io is left out: on 2026-12-09 it answered every
-// CAR request for real content, including content it had served on
-// 2026-12-04, with HTTP 200 and an empty body after about 30 seconds, so it
-// only delayed the sources after it.
+// to trustless-gateway.link, which is left out too: it answered with
+// Cloudflare errors (HTTP 521 and 526) on 2026-12-04 and again on
+// 2026-12-19, and asking it first cost every file a failed request.
+// ipfs.filebase.io and gateway.pinata.cloud returned verified CARs on both
+// days. 4everland.io is left out: on 2026-12-09 it answered every CAR
+// request for real content, including content it had served on 2026-12-04,
+// with HTTP 200 and an empty body after about 30 seconds, so it only
+// delayed the sources after it.
 var Default = []string{
-	"https://trustless-gateway.link",
 	"https://ipfs.filebase.io",
 	"https://gateway.pinata.cloud",
 }

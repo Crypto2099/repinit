@@ -1091,3 +1091,14 @@ func TestSetPatientStartsAfresh(t *testing.T) {
 		t.Fatalf("asked %s after the second refusal, before its rest of 300ms was over", gap)
 	}
 }
+
+func TestDefaultListLeavesOutTheGatewayThatIsDown(t *testing.T) {
+	for _, base := range gateway.Default {
+		if strings.Contains(base, "trustless-gateway.link") {
+			t.Fatalf("%s is in the default list", base)
+		}
+	}
+	if len(gateway.Default) == 0 {
+		t.Fatal("the default list is empty")
+	}
+}
