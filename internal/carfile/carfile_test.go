@@ -241,3 +241,24 @@ func TestSpoolLimit(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestReadCARAnyRootReturnsRootsAndVerifies(t *testing.T) {
+	d := testutil.NewMemDAG()
+	root := testutil.ImportFile(t, d, testutil.RandomBytes(9, 600_000), testutil.KuboDefault)
+	other := testutil.ImportFile(t, d, []byte("other"), testutil.KuboDefault)
+	b := testutil.CARWith(t, d, []cid.Cid{other}, root, other)
+	s, _ := carfile.NewSpool(t.TempDir())
+	defer s.Close()
+	roots, err := carfile.ReadCARAnyRoot(bytes.NewReader(b), s)
+	if err != nil || len(roots) != 1 || !roots[0].Equals(other) || s.Len() != 2 {
+		t.Fatalf("roots %v, %d blocks, err %v", roots, s.Len(), err)
+	}
+
+	b[len(b)-1] ^= 0xff
+	s2, _ := carfile.NewSpool(t.TempDir())
+	defer s2.Close()
+	roots, err = carfile.ReadCARAnyRoot(bytes.NewReader(b), s2)
+	if !errors.Is(err, carfile.ErrHashMismatch) || len(roots) != 1 {
+		t.Fatalf("tampered: roots %v, err %v", roots, err)
+	}
+}

@@ -18,6 +18,8 @@ import (
 	uio "github.com/ipfs/boxo/ipld/unixfs/io"
 	"github.com/ipfs/go-cid"
 	format "github.com/ipfs/go-ipld-format"
+	car "github.com/ipld/go-car/v2"
+	"github.com/ipld/go-car/v2/storage"
 	mh "github.com/multiformats/go-multihash"
 
 	"github.com/crypto2099/repinit/internal/carfile"
@@ -174,6 +176,60 @@ func ImportDir(t testing.TB, d *MemDAG, files map[string][]byte) cid.Cid {
 		t.Fatal(err)
 	}
 	return n.Cid()
+}
+
+// ImportShardedDir adds a HAMT-sharded directory of the given files with a
+// fan-out of fanout (a power of two from 8 to 1024; Kubo uses 256), and
+// returns its root CID. A small fan-out puts entries in sub-shards with few
+// files, so a lookup has to pass through more than one shard block.
+func ImportShardedDir(t testing.TB, d *MemDAG, files map[string][]byte, fanout int) cid.Cid {
+	t.Helper()
+	dir, err := uio.NewHAMTDirectory(d.DAGService(), 0, uio.WithMaxHAMTFanout(fanout))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for name, data := range files {
+		c := ImportFile(t, d, data, KuboDefault)
+		n, err := d.GetNode(ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := dir.AddChild(ctx, name, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n, err := dir.GetNode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Add(ctx, n); err != nil {
+		t.Fatal(err)
+	}
+	return n.Cid()
+}
+
+// CARWith returns the bytes of a CARv1 whose header names roots and whose
+// blocks are the given blocks of d, in that order and with repeats kept
+// out. It builds what a gateway sends for a path request, where the blocks
+// are a chosen set and not one whole DAG.
+func CARWith(t testing.TB, d *MemDAG, roots []cid.Cid, blocks ...cid.Cid) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	w, err := storage.NewWritable(&b, roots, car.WriteAsCarV1(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range blocks {
+		data, err := d.Get(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Put(context.Background(), c.KeyString(), data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return b.Bytes()
 }
 
 // RandomBytes returns n deterministic pseudo-random bytes.

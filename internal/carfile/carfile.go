@@ -252,6 +252,24 @@ func ReadCAR(r io.Reader, s *Store, root cid.Cid) error {
 	if len(roots) == 0 || !roots[0].Equals(root) {
 		return fmt.Errorf("%w: wanted %s, got %v", ErrWrongRoot, root, roots)
 	}
+	return readBlocks(cr, s)
+}
+
+// ReadCARAnyRoot reads a CARv1 stream into the spool like ReadCAR, but
+// accepts whatever roots the header names and returns them. The trustless
+// gateway spec leaves the roots of an answer unspecified and tells clients
+// to ignore them, so a caller that asked for a path resolves it from the
+// blocks it holds. The roots are returned also when the read fails later.
+func ReadCARAnyRoot(r io.Reader, s *Store) ([]cid.Cid, error) {
+	cr := &carReader{r: bufio.NewReaderSize(r, 1<<16)}
+	roots, err := cr.readHeader()
+	if err != nil {
+		return nil, err
+	}
+	return roots, readBlocks(cr, s)
+}
+
+func readBlocks(cr *carReader, s *Store) error {
 	for {
 		c, n, err := cr.next()
 		if err == io.EOF {
