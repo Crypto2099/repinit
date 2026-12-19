@@ -9,7 +9,7 @@ func RetryAfter(v string, now time.Time) time.Duration { return retryAfter(v, no
 // how long the gateway is left alone after it.
 func (g *Client) Refuse(retryAfter time.Duration) time.Duration {
 	now := time.Now()
-	g.refused(now, retryAfter, false, now)
+	g.refused(g.GiveTurn(), retryAfter, false, now)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.rest.Sub(now)
@@ -23,3 +23,24 @@ const (
 	MaxRest   = maxRest
 	FileShare = fileShare
 )
+
+// GiveTurn hands out a turn as a request's start would, without any pacing,
+// and returns its number.
+func (g *Client) GiveTurn() uint64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.turns++
+	return g.turns
+}
+
+// RefuseTurn records a refusal of the request that had turn seq, and
+// reports whether it was news, that is, set the rest and counted.
+func (g *Client) RefuseTurn(seq uint64) (news bool) {
+	g.mu.Lock()
+	before := g.slowed
+	g.mu.Unlock()
+	g.refused(seq, 0, false, time.Now())
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.slowed != before
+}

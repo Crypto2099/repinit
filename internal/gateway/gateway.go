@@ -104,7 +104,8 @@ type Client struct {
 	next    time.Time // pacing: no request starts before this
 	rest    time.Time // after a refusal: no request starts before this
 	told    time.Time // the rest that OnLimited has been called for
-	slowed  time.Time // when a refusal last set rest
+	turns   uint64    // turns given so far; each carries its number
+	slowed  uint64    // the last turn given when a refusal last set rest
 	inRow   int       // refusals in a row, with no other answer between
 	since   time.Time // when the present run of refusals began
 	patient bool      // see SetPatient
@@ -201,7 +202,7 @@ func (g *Client) ask(ctx context.Context, request func(answered func()) error) e
 	asked := 0
 	var firstRefused time.Time
 	for {
-		started, err := g.turn(ctx, holding)
+		seq, err := g.turn(ctx, holding)
 		if err != nil {
 			var lim *limitedError
 			if errors.As(err, &lim) && asked > 0 {
@@ -220,7 +221,7 @@ func (g *Client) ask(ctx context.Context, request func(answered func()) error) e
 		if firstRefused.IsZero() {
 			firstRefused = time.Now()
 		}
-		wait, tell, again := g.refused(started, lim.retryAfter, !queued, firstRefused)
+		wait, tell, again := g.refused(seq, lim.retryAfter, !queued, firstRefused)
 		if !again {
 			if asked > 1 {
 				lim.msg += ", asked " + times(asked)
@@ -292,19 +293,19 @@ func (g *Client) waits() bool {
 }
 
 // turn waits until the gateway may be sent another request, and returns the
-// time the turn was given. holding says the caller is the refused Fetch
+// number the turn was given (they count up from one). holding says the caller is the refused Fetch
 // whose turn it is to ask again. When the gateway is being left alone and
 // is not waited for, turn returns an ErrNotAsked error at once.
-func (g *Client) turn(ctx context.Context, holding bool) (time.Time, error) {
+func (g *Client) turn(ctx context.Context, holding bool) (uint64, error) {
 	for {
 		if err := ctx.Err(); err != nil {
-			return time.Time{}, err
+			return 0, err
 		}
 		g.mu.Lock()
 		now := time.Now()
 		if g.rest.After(now) && !g.waits() {
 			g.mu.Unlock()
-			return time.Time{}, &limitedError{msg: ErrLimited.Error() + ", and was not asked for this file", notAsked: true}
+			return 0, &limitedError{msg: ErrLimited.Error() + ", and was not asked for this file", notAsked: true}
 		}
 		if !holding && g.queued > 0 {
 			// Refused files are asking again. Nothing else is asked for
@@ -314,7 +315,7 @@ func (g *Client) turn(ctx context.Context, holding bool) (time.Time, error) {
 			select {
 			case <-clear:
 			case <-ctx.Done():
-				return time.Time{}, ctx.Err()
+				return 0, ctx.Err()
 			}
 			continue
 		}
@@ -325,8 +326,10 @@ func (g *Client) turn(ctx context.Context, holding bool) (time.Time, error) {
 		wait := at.Sub(now)
 		if wait <= 0 {
 			g.next = now.Add(g.Pace)
+			g.turns++
+			seq := g.turns
 			g.mu.Unlock()
-			return now, nil
+			return seq, nil
 		}
 		// A rest that began before the client was patient has not been
 		// reported to anyone, and may be a long one.
@@ -343,7 +346,7 @@ func (g *Client) turn(ctx context.Context, holding bool) (time.Time, error) {
 		select {
 		case <-ctx.Done():
 			t.Stop()
-			return time.Time{}, ctx.Err()
+			return 0, ctx.Err()
 		case <-t.C:
 		}
 	}
@@ -357,7 +360,7 @@ func (g *Client) answered() {
 }
 
 // refused records a "too many requests" answer to a request whose turn was
-// given at started. It returns how long the gateway is now left alone,
+// had the number seq. It returns how long the gateway is now left alone,
 // whether the caller is the one to report that through OnLimited, and
 // whether the worker waits and asks again. With again and join, the caller
 // is counted among the refused Fetches that ask again one at a time, and
@@ -366,14 +369,18 @@ func (g *Client) answered() {
 //
 // Workers share the client, so requests already on their way when the
 // gateway starts refusing all come back refused. Only the first of them is
-// news: it counts and sets the rest, and the others meet the same rest.
-func (g *Client) refused(started time.Time, retryAfter time.Duration, join bool, firstRefused time.Time) (wait time.Duration, tell, again bool) {
+// news: it counts and sets the rest, and the others meet the same rest. A
+// refusal is news when its turn was given after the last refusal that set a
+// rest. Turns are told apart by their numbers, not by the time they were
+// given: on Windows the clock moves in ticks, so two events in one tick
+// carry equal times.
+func (g *Client) refused(seq uint64, retryAfter time.Duration, join bool, firstRefused time.Time) (wait time.Duration, tell, again bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := time.Now()
-	fresh := started.After(g.slowed)
+	fresh := seq > g.slowed
 	if fresh {
-		g.slowed = now
+		g.slowed = g.turns
 		if g.inRow == 0 {
 			g.since = now
 		}

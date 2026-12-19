@@ -1092,6 +1092,30 @@ func TestSetPatientStartsAfresh(t *testing.T) {
 	}
 }
 
+// Whether a refusal is news depends on the order of the turns, never on the
+// clock: on Windows two events in one clock tick carry equal times. All of
+// this happens with no time passing between the calls.
+func TestRefusalIsNewOnlyForATurnGivenAfterTheLastRefusal(t *testing.T) {
+	g := gateway.New("https://example.invalid")
+	first, second := g.GiveTurn(), g.GiveTurn()
+	if !g.RefuseTurn(first) {
+		t.Fatal("the first refusal is news")
+	}
+	if g.RefuseTurn(second) {
+		t.Fatal("a refusal of a turn given before the last refusal was recorded is not news")
+	}
+	if g.RefuseTurn(first) {
+		t.Fatal("the same turn refused again is not news")
+	}
+	third := g.GiveTurn()
+	if !g.RefuseTurn(third) {
+		t.Fatal("a refusal of a turn given after the last refusal is news")
+	}
+	if g.RefuseTurn(third) {
+		t.Fatal("the same turn refused twice is news once")
+	}
+}
+
 func TestDefaultListLeavesOutTheGatewayThatIsDown(t *testing.T) {
 	for _, base := range gateway.Default {
 		if strings.Contains(base, "trustless-gateway.link") {
