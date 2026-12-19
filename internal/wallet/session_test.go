@@ -453,3 +453,31 @@ func TestReadScanAndSelectClearState(t *testing.T) {
 		t.Error("ReadScan kept what was built on the earlier read")
 	}
 }
+
+// Summary counts tokens by what their metadata points at, from the scan the
+// session read, whether the scan was made now or earlier.
+func TestSummaryCountsTheScan(t *testing.T) {
+	f := testutil.NewWallet(t)
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	s, err := OpenSession(Options{Dir: t.TempDir()}, io.Discard, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if got := s.Summary(); got != (TokenSummary{}) {
+		t.Errorf("before a scan was read: %+v", got)
+	}
+	c := koios.New("")
+	c.BaseURL = srv.URL
+	if _, err := s.Scan(context.Background(), c, ScanOptions{Addresses: []string{base1}, History: 50}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReadScan(); err != nil {
+		t.Fatal(err)
+	}
+	want := TokenSummary{Tokens: 11, Policies: 3, WithIPFS: 8, Files: 2, OnChain: 1, Web: 0, Arweave: 1, RegistryOnly: 1, NoMetadata: 2, Guesses: 1}
+	if got := s.Summary(); got != want {
+		t.Errorf("summary %+v, want %+v", got, want)
+	}
+}

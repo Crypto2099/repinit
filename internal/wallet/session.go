@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/ipfs/go-cid"
+
 	"github.com/crypto2099/repinit/internal/backup"
 	"github.com/crypto2099/repinit/internal/fsutil"
 	"github.com/crypto2099/repinit/internal/gateway"
@@ -22,6 +24,7 @@ import (
 	"github.com/crypto2099/repinit/internal/kubo"
 	"github.com/crypto2099/repinit/internal/manifest"
 	"github.com/crypto2099/repinit/internal/routing"
+	"github.com/crypto2099/repinit/internal/tokenmeta"
 )
 
 // CheckEvent is the outcome of the check of one target.
@@ -508,4 +511,71 @@ func (s *Session) Report(adv Advice) (string, error) {
 		return "", err
 	}
 	return rep, nil
+}
+
+// TokenSummary counts what the scan found, in the terms the wizard tells the
+// user. Each count is of tokens, except Files.
+type TokenSummary struct {
+	Tokens   int
+	Policies int
+	// WithIPFS are the tokens that point at least one file on IPFS, and
+	// Files the distinct IPFS files they point at (a CIDv0 and the CIDv1
+	// with the same hash count once, and a path into a folder counts as the
+	// folder).
+	WithIPFS int
+	Files    int
+	// OnChain, Web and Arweave are the tokens that keep at least one file
+	// inline (data:), on the web or on Arweave, whatever else they point at.
+	OnChain int
+	Web     int
+	Arweave int
+	// RegistryOnly are the tokens with only a token registry entry, and
+	// NoMetadata those with no metadata at all.
+	RegistryOnly int
+	NoMetadata   int
+	// Guesses are the tokens whose metadata was found through a form no
+	// standard defines.
+	Guesses int
+}
+
+// Summary counts the tokens of the scan ReadScan read.
+func (s *Session) Summary() TokenSummary {
+	var t TokenSummary
+	policies := map[string]bool{}
+	files := map[string]bool{}
+	for _, r := range s.records {
+		t.Tokens++
+		policies[r.PolicyID] = true
+		var data, web, arweave bool
+		for _, ref := range r.References {
+			switch tokenmeta.Class(ref.Class) {
+			case tokenmeta.ClassData:
+				data = true
+			case tokenmeta.ClassWeb:
+				web = true
+			case tokenmeta.ClassArweave:
+				arweave = true
+			case tokenmeta.ClassIPFS:
+				if c, err := cid.Decode(ref.CID); err == nil {
+					files[fmt.Sprint(c.Type())+"/"+string(c.Hash())] = true
+				}
+			}
+		}
+		for _, b := range []struct {
+			on bool
+			n  *int
+		}{{data, &t.OnChain}, {web, &t.Web}, {arweave, &t.Arweave}, {r.Outcome == outcomeIPFS, &t.WithIPFS}, {r.Guess != "", &t.Guesses}} {
+			if b.on {
+				*b.n++
+			}
+		}
+		switch {
+		case r.Source == sourceRegistry:
+			t.RegistryOnly++
+		case r.Outcome == outcomeNoMetadata:
+			t.NoMetadata++
+		}
+	}
+	t.Policies, t.Files = len(policies), len(files)
+	return t
 }

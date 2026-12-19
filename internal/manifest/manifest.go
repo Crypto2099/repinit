@@ -39,6 +39,9 @@ type Manifest struct {
 	CreatedAt time.Time  `json:"created_at"`
 	UpdatedAt time.Time  `json:"updated_at"`
 	Inventory *Inventory `json:"inventory,omitempty"`
+	// Source records what the folder backs up. Folders written before it
+	// existed have none.
+	Source *Source `json:"source,omitempty"`
 	// Destinations are the places the backups have been pinned.
 	Destinations []*Destination `json:"destinations,omitempty"`
 	Pins         []*Pin         `json:"pins"`
@@ -52,6 +55,28 @@ type Manifest struct {
 type Inventory struct {
 	CompletedAt time.Time `json:"completed_at"`
 	Count       int       `json:"count"`
+}
+
+// Source kinds.
+const (
+	SourceBlockfrost = "blockfrost"
+	SourceWallet     = "wallet"
+	SourcePolicy     = "policy"
+)
+
+// Source is what a working folder backs up. A wallet's address is public but
+// identifies the wallet, so it is kept here and in no other file.
+type Source struct {
+	Kind string `json:"kind"`
+	// Address is the address a wallet scan sends: the wallet's stake
+	// address, or the one address that names no stake key. Policy is the
+	// policy ID of a policy backup.
+	Address string `json:"address,omitempty"`
+	Policy  string `json:"policy,omitempty"`
+	// ScannedAt and Assets say when the last complete scan ended and how
+	// many tokens it found. A record with no ScannedAt has no complete scan.
+	ScannedAt time.Time `json:"scanned_at,omitzero"`
+	Assets    int       `json:"assets,omitempty"`
 }
 
 // Pin is one CID from Blockfrost's pin list and what has happened to it.

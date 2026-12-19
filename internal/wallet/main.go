@@ -430,7 +430,7 @@ func route(o options) (stakes, payments, sent, notes []string) {
 			if a.stakeOf != "" {
 				notes = append(notes, fmt.Sprintf("Note: %s is one address of a wallet, and only the tokens at that one address are read (-address-only). The wallet's stake address, %s, covers all of its addresses.", short(a.text), a.stakeOf))
 			} else {
-				notes = append(notes, fmt.Sprintf("Note: %s has no stake part, so it does not name a wallet; only the tokens at that one address are read.", short(a.text)))
+				notes = append(notes, fmt.Sprintf("Note: %s does not name its wallet's stake key, so only the tokens at that one address are read.", short(a.text)))
 			}
 		}
 		sent = append(sent, send)

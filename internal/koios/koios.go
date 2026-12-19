@@ -64,6 +64,9 @@ type Client struct {
 	// Note, if set, is told about events worth reporting, such as a body
 	// size refused.
 	Note func(string)
+	// UserAgent names the program and its version to Koios; empty means
+	// "repinit".
+	UserAgent string
 
 	token    string
 	limiter  *rate.Limiter
@@ -267,7 +270,11 @@ func (c *Client) once(ctx context.Context, method, u string, body []byte) ([]byt
 		return nil, 0, nil, err
 	}
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "repinit")
+	ua := c.UserAgent
+	if ua == "" {
+		ua = "repinit"
+	}
+	req.Header.Set("User-Agent", ua)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

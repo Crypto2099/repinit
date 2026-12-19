@@ -459,7 +459,7 @@ func TestBaseAddressScansWholeWallet(t *testing.T) {
 		"The whole wallet is read, through its stake address " + stake1,
 		"The whole wallet is read, through its stake address " + stake2,
 		"is covered by its stake address",
-		"has no stake part",
+		"does not name its wallet's stake key",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q: %s", want, out)

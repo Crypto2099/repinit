@@ -44,11 +44,13 @@ func PB(s string) string { return `{"bytes":"` + Hx(s) + `"}` }
 // request.
 type FakeKoios struct {
 	// Mu guards the request records below while the fake serves.
-	Mu       sync.Mutex
-	Paths    []string
-	Queries  []string
-	Bodies   []string
-	Auth     []string
+	Mu      sync.Mutex
+	Paths   []string
+	Queries []string
+	Bodies  []string
+	Auth    []string
+	// Agents holds each request's User-Agent.
+	Agents   []string
 	Holdings []map[string]string
 	AtAddr   []map[string]string
 	Infos    []map[string]any
@@ -57,6 +59,8 @@ type FakeKoios struct {
 	// Deep is an asset name (hex) whose asset_info row the fake nests
 	// deeper than Go's JSON decoder accepts.
 	Deep string
+	// Refuse, if set, is the HTTP status every request is answered with.
+	Refuse int
 }
 
 func (f *FakeKoios) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -66,8 +70,26 @@ func (f *FakeKoios) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.Queries = append(f.Queries, r.URL.RawQuery)
 	f.Bodies = append(f.Bodies, string(body))
 	f.Auth = append(f.Auth, r.Header.Get("Authorization"))
+	f.Agents = append(f.Agents, r.Header.Get("User-Agent"))
 	f.Mu.Unlock()
+	if f.Refuse != 0 {
+		w.WriteHeader(f.Refuse)
+		fmt.Fprint(w, "refused")
+		return
+	}
 	switch r.URL.Path {
+	case "/policy_asset_list":
+		if r.URL.Query().Get("offset") != "0" {
+			fmt.Fprint(w, "[]")
+			return
+		}
+		var out []map[string]string
+		for _, h := range f.Holdings {
+			if h["policy_id"] == r.URL.Query().Get("_asset_policy") {
+				out = append(out, map[string]string{"asset_name": h["asset_name"], "fingerprint": h["fingerprint"], "total_supply": h["quantity"]})
+			}
+		}
+		json.NewEncoder(w).Encode(out)
 	case "/account_assets", "/address_assets":
 		if r.URL.Query().Get("offset") != "0" {
 			fmt.Fprint(w, "[]")
