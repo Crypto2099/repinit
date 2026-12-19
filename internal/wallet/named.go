@@ -237,7 +237,7 @@ func (n *namer) one(ctx context.Context, r bref, row *indexRow, base string, ima
 		row.Status = "path not followed: " + chk.PathError
 		return
 	case selLimited:
-		row.Status = "not answered: a gateway refused for coming too soon or could not be reached; the next run asks again"
+		row.Status = "not answered: a gateway refused for coming too soon, could not be reached, or had a server error; the next run asks again"
 		return
 	case selNotFile:
 		row.Status = "not a file or folder: " + chk.Kind
@@ -263,7 +263,9 @@ func (n *namer) one(ctx context.Context, r bref, row *indexRow, base string, ima
 	if pin.Backup.Status != manifest.BackupOK {
 		row.Status = stBackupFail
 		if len(pin.Backup.Attempts) > 0 {
-			row.Note = joinNote(row.Note, pin.Backup.Attempts[len(pin.Backup.Attempts)-1].Error)
+			if a, ok := tellingAttempt(pin.Backup.Attempts, Advice{}); ok {
+				row.Note = joinNote(row.Note, a.Source+": "+a.Error)
+			}
 		}
 		return
 	}

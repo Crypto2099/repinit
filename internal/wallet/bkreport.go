@@ -111,7 +111,7 @@ func buildReport(p *bplan, checks map[string]*checkRec, sel *selection, rows []i
 		case c == nil:
 			who["not checked"]++
 		case c.Limited:
-			who["not answered: a gateway refused for coming too soon or could not be reached"]++
+			who["not answered: a gateway refused for coming too soon, could not be reached, or had a server error"]++
 		case c.PathError != "":
 			who["path not followed"]++
 		case !c.Found:
@@ -286,59 +286,81 @@ func routingClass(c *checkRec) string {
 }
 
 // failureClass names why a backup failed, from the most telling attempt: a
-// transfer cut off, a stall or a not-found says more about the content than
-// a refusal for coming too soon, which is the class only when every source
-// asked refused. What the check kept is not a source that answered.
+// transfer cut off, a stall, a server error, an incomplete DAG, a not-found,
+// in that order, with a refusal for rate named only when every source asked
+// refused. What the check kept is not a source that answered.
 func failureClass(at []manifest.Attempt, adv Advice) string {
-	best, bestRank := "", 99
-	refused := false
-	var last string
+	a, ok := tellingAttempt(at, adv)
+	if !ok {
+		return "other: "
+	}
+	class, _ := attemptClass(a.Error, adv)
+	if class == "" {
+		return "the gateway refused for coming too soon"
+	}
+	return class
+}
+
+// tellingAttempt picks the attempt that says most about why a backup
+// failed: the best ranked of the attempts that are not refusals for rate,
+// else the last refusal, else the last attempt of any source. The check's
+// own blocks are skipped unless nothing else was tried.
+func tellingAttempt(at []manifest.Attempt, adv Advice) (manifest.Attempt, bool) {
+	var best, lastRefusal, last manifest.Attempt
+	bestRank, haveBest, haveRefusal, haveLast := 99, false, false, false
 	for _, a := range at {
 		if a.Source == (localSource{}).Name() {
 			continue
 		}
-		last = a.Error
+		last, haveLast = a, true
 		class, rank := attemptClass(a.Error, adv)
 		if class == "" {
-			refused = true
+			lastRefusal, haveRefusal = a, true
 			continue
 		}
 		if rank < bestRank {
-			best, bestRank = class, rank
+			best, bestRank, haveBest = a, rank, true
 		}
 	}
 	switch {
-	case best != "":
-		return best
-	case refused:
-		return "the gateway refused for coming too soon"
-	case last == "" && len(at) > 0:
-		last = at[len(at)-1].Error
+	case haveBest:
+		return best, true
+	case haveRefusal:
+		return lastRefusal, true
+	case haveLast:
+		return last, true
+	case len(at) > 0:
+		return at[len(at)-1], true
 	}
-	return "other: " + netutil.Clean(last, 80)
+	return manifest.Attempt{}, false
 }
 
 // attemptClass names what one attempt's error says, with its rank, lowest
-// first. A refusal for rate has no class.
+// first. A refusal for rate has no class. An error nothing else matches is
+// named by its cause alone, the text before the first "; ", so the blocks
+// kept and the block that did not come never split a class.
 func attemptClass(msg string, adv Advice) (string, int) {
 	e := strings.ToLower(msg)
 	switch {
-	case strings.Contains(e, "cut the transfer off"):
+	case strings.Contains(e, "cut the transfer off") || strings.Contains(e, "held no more of this file"):
 		return "the gateway cut the transfer off partway", 0
 	case strings.Contains(e, "too many requests") || strings.Contains(e, "limiting"):
 		return "", 0
 	case strings.Contains(e, "stalled") || strings.Contains(e, "no answer within"):
 		return "the transfer stalled or got no answer", 1
-	case strings.Contains(e, "missing") || strings.Contains(e, "incomplete") || strings.Contains(e, "not complete"):
-		return "the gateway's CAR ended before the DAG was complete", 2
 	case strings.Contains(e, "http 404") || strings.Contains(e, "http 504") || strings.Contains(e, "could not find"):
-		return "the gateway could not find it this time", 3
+		return "the gateway could not find it this time", 4
+	case strings.Contains(e, "(http 5") || strings.Contains(e, "could not be reached"):
+		return "the gateway had a server error or could not be reached", 2
+	case strings.Contains(e, "missing") || strings.Contains(e, "incomplete") || strings.Contains(e, "not complete"):
+		return "the gateway's CAR ended before the DAG was complete", 3
 	case strings.Contains(e, "limit") || strings.Contains(e, "too large") || strings.Contains(e, "more data than"):
-		return adv.OverSize, 4
+		return adv.OverSize, 5
 	case strings.Contains(e, "larger than 2 mib"):
-		return "a block over 2 MiB", 4
+		return "a block over 2 MiB", 5
 	}
-	return "other: " + netutil.Clean(msg, 80), 5
+	cause, _, _ := strings.Cut(msg, "; ")
+	return "other: " + netutil.Clean(cause, 80), 6
 }
 
 func writeList(b *strings.Builder, title string, p *bplan, rows []indexRow, match func(string) bool) {
