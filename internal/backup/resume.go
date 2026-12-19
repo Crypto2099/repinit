@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 
@@ -301,7 +302,12 @@ func (s *cidState) sourceNames() string { return strings.Join(s.gave, ", ") }
 
 // readBudget is the most bytes all the requests for one CID may read in a
 // run: twice its limit, with room for the repeats a source may send.
-func readBudget(limit int64) int64 { return 2*limit + 8<<20 }
+func readBudget(limit int64) int64 {
+	if limit > (math.MaxInt64-8<<20)/2 {
+		return math.MaxInt64
+	}
+	return 2*limit + 8<<20
+}
 
 // isBadAnswer reports whether err says the source sent something that is
 // not the DAG asked for: a block that does not match its CID or is too
