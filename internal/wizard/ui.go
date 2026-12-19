@@ -110,6 +110,12 @@ func (u *UI) YesNo(prompt string, def bool) (bool, error) {
 // user's terminal not showing anything they type, so the terminal state is
 // restored before exiting.
 func (u *UI) Secret(prompt string) (string, error) {
+	return u.secret(prompt, term.ReadPassword)
+}
+
+// secret is Secret with the terminal read passed in, so that SecretLine
+// shares its prompt, its Ctrl-C handling and its plain reading off a terminal.
+func (u *UI) secret(prompt string, read func(fd int) ([]byte, error)) (string, error) {
 	if !u.isTTY {
 		if u.inFd >= 0 {
 			u.Say("(This window cannot hide what you type, so it will be visible on screen.)")
@@ -134,7 +140,7 @@ func (u *UI) Secret(prompt string) (string, error) {
 		case <-done:
 		}
 	}()
-	b, err := term.ReadPassword(u.inFd)
+	b, err := read(u.inFd)
 	signal.Stop(sig)
 	close(done)
 	fmt.Fprintln(u.out)
