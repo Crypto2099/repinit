@@ -438,13 +438,15 @@ func runBackup(ctx context.Context, o Options, cf cmdFlags, out io.Writer) error
 		return err
 	}
 	defer s.Close()
-	if _, err := s.ReadScan(); err != nil {
+	counts, err := s.ReadScan()
+	if err != nil {
 		return err
 	}
 	choose, err := otherChoice(cf.other)
 	if err != nil {
 		return err
 	}
+	fmt.Fprintf(out, "%d assets, %d references, %d distinct IPFS targets.\n", counts.Assets, counts.References, counts.Targets)
 	var node *kubo.Client
 	if cf.kubo != "" {
 		if node, err = kubo.New(cf.kubo); err != nil {
@@ -647,9 +649,6 @@ func addPins(m *manifest.Manifest, s *selection) error {
 	})
 }
 
-// runStage backs up this run's selection only: pins an earlier run added
-// under other choices (-other, a higher -max-size) are left as they are.
-// No CID is accepted past -max-size, whatever its root block declared.
 // maxBytes is the bound on one CID's download: the larger of the two limits,
 // or none if either is none.
 func maxBytes(s *selection) int64 {
@@ -659,6 +658,9 @@ func maxBytes(s *selection) int64 {
 	return max(s.cap, s.otherCap)
 }
 
+// runStage backs up this run's selection only: pins an earlier run added
+// under other choices (-other, a higher -max-size) are left as they are.
+// No CID is accepted past -max-size, whatever its root block declared.
 func runStage(ctx context.Context, o Options, m *manifest.Manifest, sel *selection, clients []*gateway.Client, node *kubo.Client, out io.Writer) (backup.Result, error) {
 	sources := []backup.Source{localSource{dir: filepath.Join(o.Dir, blocksDirName)}}
 	for _, g := range clients {

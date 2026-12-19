@@ -153,6 +153,9 @@ type Choices struct {
 type BackupOptions struct {
 	// IgnoreSpace starts the backup though Space says the disk is too full.
 	IgnoreSpace bool
+	// Node is the user's own IPFS node, asked after the gateways; nil keeps
+	// the node given to Check.
+	Node *kubo.Client
 }
 
 // Session is one run in one working folder. It holds the folder's lock
@@ -291,7 +294,6 @@ func (s *Session) ReadScan() (Counts, error) {
 	s.reset()
 	s.records, s.checks = records, checks
 	s.p = buildPlan(records, func(string) bool { return false })
-	fmt.Fprintf(s.out, "%d assets, %d references, %d distinct IPFS targets.\n", len(records), len(s.p.refs), len(s.p.targets))
 	return Counts{Assets: len(records), References: len(s.p.refs), Targets: len(s.p.targets)}, nil
 }
 
@@ -453,6 +455,10 @@ func (s *Session) Backup(ctx context.Context, bo BackupOptions) (backup.Result, 
 		if need, free, err := s.Space(); err == nil && need > free {
 			return backup.Result{}, fmt.Errorf("the backups and named files need about %s and the disk has %s free", human(need), human(free))
 		}
+	}
+	s.setup()
+	if bo.Node != nil {
+		s.node = bo.Node
 	}
 	if err := addPins(m, s.sel); err != nil {
 		return backup.Result{}, err

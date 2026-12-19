@@ -14,6 +14,7 @@ import (
 
 	"github.com/ipfs/go-cid"
 
+	"github.com/crypto2099/repinit/internal/backup"
 	"github.com/crypto2099/repinit/internal/fsutil"
 	"github.com/crypto2099/repinit/internal/koios"
 	"github.com/crypto2099/repinit/internal/testutil"
@@ -115,6 +116,9 @@ func TestSessionScanRefusesWhatItCannotScan(t *testing.T) {
 	}
 	path := filepath.Join(dir, scanCopyName)
 	before, _ := os.ReadFile(path)
+	f.Mu.Lock()
+	sent := len(f.Paths)
+	f.Mu.Unlock()
 	for name, so := range map[string]ScanOptions{
 		"nothing":     {},
 		"both":        {Policy: strings.Repeat("a1", 28), Addresses: []string{base1}},
@@ -129,9 +133,16 @@ func TestSessionScanRefusesWhatItCannotScan(t *testing.T) {
 	if after, _ := os.ReadFile(path); !bytes.Equal(before, after) || len(before) == 0 {
 		t.Error("a refused scan changed scan.jsonl")
 	}
-	// A policy ID in capitals is the same ID.
-	if _, err := (ScanOptions{Policy: strings.ToUpper(strings.Repeat("a1", 28))}).options(); err != nil {
-		t.Errorf("capitals: %v", err)
+	// A refusal sends nothing: the check is made before any request.
+	f.Mu.Lock()
+	if len(f.Paths) != sent {
+		t.Errorf("refused scans sent %d requests", len(f.Paths)-sent)
+	}
+	f.Mu.Unlock()
+	// A policy ID in capitals is the same ID, in lower case.
+	o, err := (ScanOptions{Policy: " " + strings.ToUpper(strings.Repeat("a1", 28)) + " "}).options()
+	if err != nil || o.policy != strings.Repeat("a1", 28) {
+		t.Errorf("capitals: %q %v", o.policy, err)
 	}
 }
 
@@ -263,5 +274,182 @@ func TestSummarizeStopsAtTheLargestSize(t *testing.T) {
 	got := s.Summarize(100)
 	if got.FoundBytes != math.MaxInt64 || got.OverLimitBytes != math.MaxInt64 || got.OverLimit != 1 {
 		t.Errorf("%+v", got)
+	}
+}
+
+// sessionFixture is a folder with one scan whose one file is served by a fake
+// gateway; the file has several blocks, so the check does not keep it whole.
+func sessionFixture(t *testing.T, content []byte, inDAG bool) (o Options, dag *testutil.MemDAG, c cid.Cid) {
+	t.Helper()
+	noPace(t)
+	dag = testutil.NewMemDAG()
+	scratch := testutil.NewMemDAG()
+	if inDAG {
+		c = testutil.ImportFile(t, dag, content, testutil.KuboDefault)
+	} else {
+		c = testutil.ImportFile(t, scratch, content, testutil.KuboDefault)
+	}
+	gw, rt, _ := testutil.NewFakeIPFS(t, dag, nil)
+	in := writeScan(t, []record{{Fingerprint: fp(1), FingerprintMatches: true, PolicyID: "p0", AssetName: "01",
+		References: []refRecord{ipfsRef("image", c, "", "image/png")}}})
+	return Options{Dir: t.TempDir(), In: in, Gateways: []string{gw}, Router: rt, CheckWorkers: 2, Concurrency: 2,
+		IdleFound: time.Second, IdleNobody: time.Second}, dag, c
+}
+
+// A session that reads the stored checks and skips Check still has the
+// gateways, so nothing is recorded as failed for want of a source.
+func TestBackupWithoutCheckStillHasSources(t *testing.T) {
+	o, _, _ := sessionFixture(t, pngBytes(41, 600_000), true)
+	s, err := OpenSession(o, io.Discard, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReadScan(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Check(context.Background(), CheckOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	o.In = ""
+	s2, err := OpenSession(o, io.Discard, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	if _, err := s2.ReadScan(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s2.Select(context.Background(), Choices{}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := s2.Backup(context.Background(), BackupOptions{})
+	if err != nil || res.BackedUp != 1 || res.Failed != 0 {
+		t.Errorf("%+v %v", res, err)
+	}
+}
+
+// Targets not found are asked about again only with Recheck.
+func TestRecheckAsksAgainOnlyOnRequest(t *testing.T) {
+	o, dag, c := sessionFixture(t, pngBytes(42, 400), false)
+	s, err := OpenSession(o, io.Discard, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.ReadScan(); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := s.Check(ctx, CheckOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Summarize(0); got.NotFound != 1 {
+		t.Fatalf("%+v", got)
+	}
+	// The content turns up on the network.
+	testutil.ImportFile(t, dag, pngBytes(42, 400), testutil.KuboDefault)
+	_ = c
+	if err := s.Check(ctx, CheckOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Summarize(0); got.NotFound != 1 {
+		t.Errorf("asked again without Recheck: %+v", got)
+	}
+	if err := s.Check(ctx, CheckOptions{Recheck: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Summarize(0); got.Found != 1 {
+		t.Errorf("not asked again with Recheck: %+v", got)
+	}
+}
+
+func TestBackupRefusesAFullDiskUnlessToldToGoOn(t *testing.T) {
+	o, _, _ := sessionFixture(t, pngBytes(43, 400), true)
+	s, err := OpenSession(o, io.Discard, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	if _, err := s.ReadScan(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Check(ctx, CheckOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Select(ctx, Choices{}); err != nil {
+		t.Fatal(err)
+	}
+	s.sel.backup[0].Size = 1 << 60 // more than any disk
+	if need, free, err := s.Space(); err != nil || need <= free {
+		t.Fatalf("space %d %d %v", need, free, err)
+	}
+	if _, err := s.Backup(ctx, BackupOptions{}); err == nil || !strings.Contains(err.Error(), "disk has") {
+		t.Errorf("no refusal: %v", err)
+	}
+	res, err := s.Backup(ctx, BackupOptions{IgnoreSpace: true})
+	if err != nil || res.BackedUp != 1 {
+		t.Errorf("%+v %v", res, err)
+	}
+}
+
+// The backup stage's summary lines are for the command; a caller with an
+// event handler gets events only.
+func TestBackupSummaryIsQuietWithAnEventHandler(t *testing.T) {
+	for _, handler := range []bool{false, true} {
+		o, _, _ := sessionFixture(t, pngBytes(44, 400), true)
+		var out bytes.Buffer
+		events := 0
+		if handler {
+			o.OnEvent = func(backup.Event) { events++ }
+		}
+		s, err := OpenSession(o, &out, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.Background()
+		s.ReadScan()
+		if err := s.Check(ctx, CheckOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		s.Select(ctx, Choices{})
+		if _, err := s.Backup(ctx, BackupOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		s.Close()
+		if has := strings.Contains(out.String(), "Backup: "); has == handler {
+			t.Errorf("handler %v: summary printed %v", handler, has)
+		}
+		if handler && events == 0 {
+			t.Error("no events reached the handler")
+		}
+	}
+}
+
+// A new ReadScan forgets the selection and what was built on it; a new
+// Select forgets the results of the earlier one.
+func TestReadScanAndSelectClearState(t *testing.T) {
+	o, _, _ := sessionFixture(t, pngBytes(45, 400), true)
+	s, err := OpenSession(o, io.Discard, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	s.ReadScan()
+	if err := s.Check(ctx, CheckOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	s.Select(ctx, Choices{})
+	s.rows, s.bres = []indexRow{{}}, &backup.Result{}
+	s.Select(ctx, Choices{})
+	if s.rows != nil || s.bres != nil {
+		t.Error("Select kept the results of an earlier selection")
+	}
+	s.rows, s.bres = []indexRow{{}}, &backup.Result{}
+	s.ReadScan()
+	if s.sel != nil || s.rows != nil || s.bres != nil {
+		t.Error("ReadScan kept what was built on the earlier read")
 	}
 }
