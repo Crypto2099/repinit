@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"time"
 
 	"github.com/ipfs/go-cid"
 
@@ -29,8 +30,26 @@ type Source interface {
 	Fetch(ctx context.Context, c cid.Cid, tmpDir string, limit int64) (*carfile.Store, string, error)
 }
 
-// GatewaySource fetches from a public trustless gateway.
+// limited is implemented by a source whose service can refuse a request
+// because too many have been sent. Such a refusal says nothing about the
+// content, and the source's Fetch reports it with an error that matches
+// gateway.ErrLimited.
+type limited interface {
+	// OnLimited has fn called each time the source starts to wait before
+	// asking its service again. A nil fn ends the calls.
+	OnLimited(fn func(wait time.Duration))
+	// SetPatient says whether the source is the last thing left to ask, so
+	// that waiting for it holds up nothing else. Run calls it with false
+	// before the first pass and with true before the last.
+	SetPatient(patient bool)
+}
+
+// GatewaySource fetches from a public trustless gateway. The gateway client
+// paces its requests and handles a gateway that limits them.
 type GatewaySource struct{ G *gateway.Client }
+
+func (s GatewaySource) OnLimited(fn func(wait time.Duration)) { s.G.OnLimited = fn }
+func (s GatewaySource) SetPatient(patient bool)               { s.G.SetPatient(patient) }
 
 func (s GatewaySource) Name() string {
 	if u, err := url.Parse(s.G.Base); err == nil && u.Host != "" {

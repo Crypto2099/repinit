@@ -21,6 +21,7 @@ import (
 	"github.com/crypto2099/repinit/internal/blockfrost"
 	"github.com/crypto2099/repinit/internal/carfile"
 	"github.com/crypto2099/repinit/internal/fsutil"
+	"github.com/crypto2099/repinit/internal/gateway"
 	"github.com/crypto2099/repinit/internal/manifest"
 	"github.com/crypto2099/repinit/internal/netutil"
 )
@@ -40,6 +41,12 @@ type Config struct {
 	SetAsideAfter int
 	// Reverify re-reads every existing backup and redoes any that fail.
 	Reverify bool
+	// Select, if set, limits the run to the pins it accepts; the others
+	// are neither worked on nor counted.
+	Select func(p *manifest.Pin) bool
+	// MaxBytes, if above zero, caps the bytes accepted for any one CID,
+	// whatever size its pin records: a root block can understate its DAG.
+	MaxBytes int64
 	// OnEvent, if set, is called for progress. Calls are serialized.
 	OnEvent func(Event)
 }
@@ -52,6 +59,10 @@ const (
 	EvFailed
 	EvSetAside
 	EvRetrying
+	// EvSlowed: in the last pass a source's service refused a request
+	// because too many had been sent, and the source leaves it alone for
+	// Wait before asking again. No file has failed by it.
+	EvSlowed
 )
 
 // Event reports progress.
@@ -62,6 +73,10 @@ type Event struct {
 	CID    string
 	Source string
 	Err    error
+	Wait   time.Duration // EvSlowed: how long the service is left alone
+	// Again, with EvFailed: some source has not answered for this CID, and
+	// a later pass of this run asks it.
+	Again bool
 }
 
 // Result summarizes a run.
@@ -101,6 +116,9 @@ func Run(ctx context.Context, m *manifest.Manifest, cfg Config) (Result, error) 
 	limits := map[string]int64{}
 	m.View(func(m *manifest.Manifest) {
 		for _, p := range m.Pins {
+			if cfg.Select != nil && !cfg.Select(p) {
+				continue
+			}
 			res.Total++
 			if !cfg.Reverify && Done(m, p) {
 				res.AlreadyDone++
@@ -112,31 +130,58 @@ func Run(ctx context.Context, m *manifest.Manifest, cfg Config) (Result, error) 
 				other = append(other, p.CID)
 			}
 			limits[p.CID] = sizeLimit(p.Size)
+			if cfg.MaxBytes > 0 && (limits[p.CID] == 0 || limits[p.CID] > cfg.MaxBytes) {
+				limits[p.CID] = cfg.MaxBytes
+			}
 		}
 	})
 	todo := append(pinned, other...)
 
 	r := &runner{m: m, cfg: cfg, tmpDir: tmpDir, breakers: map[string]*breaker{}, limits: limits}
+	var limiting []limited
 	for _, s := range cfg.Sources {
 		r.breakers[s.Name()] = &breaker{}
+		if l, ok := s.(limited); ok {
+			name := s.Name()
+			l.SetPatient(false)
+			l.OnLimited(func(wait time.Duration) {
+				r.emit(Event{Kind: EvSlowed, Source: name, Wait: wait})
+			})
+			defer l.OnLimited(nil)
+			limiting = append(limiting, l)
+		}
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	r.cancel = cancel
 
-	retry := r.pass(ctx, todo, cfg.Sources, true)
+	first := make([]job, len(todo))
+	for i, c := range todo {
+		first[i] = job{cid: c, sources: cfg.Sources}
+	}
+	retry := r.pass(ctx, first, passFirst)
 
-	// CIDs that failed while a networked source was set aside get one more
-	// try from those sources, so setting one aside never costs a CID.
-	if len(retry) > 0 && r.stopped() == nil && ctx.Err() == nil {
-		var aside []Source
-		for _, s := range cfg.Sources {
-			if r.breakers[s.Name()].isSetAside() {
-				aside = append(aside, s)
+	// A CID that failed while some source had not answered for it, because
+	// the source was set aside or was refusing requests, is asked for at
+	// those sources now. So neither costs a CID that the source has, unless
+	// the source goes on refusing. With nothing else left to ask, a source
+	// that limits requests is waited for.
+	//
+	// A source waits for one file for a share of its patience only, so that
+	// a file it will not serve does not cost the files after it. A file
+	// that used up its share may simply have come at a bad time, so it is
+	// asked for once more when the others are done.
+	for _, kind := range []passKind{passAgain, passFinal} {
+		if len(retry) == 0 || r.stopped() != nil || ctx.Err() != nil {
+			break
+		}
+		if kind == passAgain {
+			for _, l := range limiting {
+				l.SetPatient(true)
 			}
 		}
 		r.emit(Event{Kind: EvRetrying, Total: len(retry)})
-		r.pass(ctx, retry, aside, false)
+		retry = r.pass(ctx, retry, kind)
 	}
 
 	for _, s := range cfg.Sources {
@@ -290,35 +335,56 @@ type outcome int
 const (
 	outOK outcome = iota
 	outFailed
-	outFailedWithSkips // failed, and some source was set aside
-	outAbandoned       // the run stopped before this CID finished
+	outAbandoned // the run stopped before this CID finished
 )
 
-// pass works through cids with the given sources. It returns the CIDs that
-// failed while some source was set aside.
-func (r *runner) pass(ctx context.Context, cids []string, sources []Source, firstPass bool) []string {
-	pr := &progress{total: len(cids)}
-	jobs := make(chan string)
+// job is one CID and the sources to try for it, in order.
+type job struct {
+	cid     string
+	sources []Source
+}
+
+// passKind says which of a run's passes is being made.
+type passKind int
+
+const (
+	// passFirst: every CID with every source. A source that keeps failing
+	// is set aside, and no source that limits requests is waited for.
+	passFirst passKind = iota
+	// passAgain: the CIDs that failed while a source had not answered for
+	// them, with those sources, which are now waited for.
+	passAgain
+	// passFinal: the CIDs a source went on refusing in passAgain, with
+	// those sources once more.
+	passFinal
+)
+
+// pass works through jobs. It returns a job for every CID that failed while
+// some of its sources had not answered for it, naming those sources.
+func (r *runner) pass(ctx context.Context, todo []job, kind passKind) []job {
+	pr := &progress{total: len(todo)}
+	jobs := make(chan job)
 	var mu sync.Mutex
-	var retry []string
+	var retry []job
 	var wg sync.WaitGroup
 	for range r.cfg.Concurrency {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for c := range jobs {
-				if r.one(ctx, c, sources, firstPass, pr) == outFailedWithSkips {
+			for j := range jobs {
+				out, unanswered := r.one(ctx, j.cid, j.sources, kind, pr)
+				if out == outFailed && len(unanswered) > 0 {
 					mu.Lock()
-					retry = append(retry, c)
+					retry = append(retry, job{cid: j.cid, sources: unanswered})
 					mu.Unlock()
 				}
 			}
 		}()
 	}
 feed:
-	for _, c := range cids {
+	for _, j := range todo {
 		select {
-		case jobs <- c:
+		case jobs <- j:
 		case <-ctx.Done():
 			break feed
 		}
@@ -330,10 +396,19 @@ feed:
 
 // one backs up a single CID. On the first pass networked sources that have
 // been set aside are skipped and failures replace the attempts of earlier
-// runs; on the retry pass the new attempts are added to them.
-func (r *runner) one(ctx context.Context, c string, sources []Source, firstPass bool, pr *progress) outcome {
+// runs; on the later passes the new attempts are added to them.
+//
+// With a failure it returns the sources that have not answered for this
+// CID and are worth asking again. From the first pass those are the sources
+// skipped and the sources that refused the request because too many had
+// been sent, or were not asked for that reason. Such a refusal says nothing
+// about the content. From the pass after it they are the sources that were
+// asked and went on refusing; one that was not asked had been given up on.
+// From the final pass there are none.
+func (r *runner) one(ctx context.Context, c string, sources []Source, kind passKind, pr *progress) (outcome, []Source) {
+	firstPass := kind == passFirst
 	if ctx.Err() != nil {
-		return outAbandoned
+		return outAbandoned, nil
 	}
 	carRel := manifest.CARPath(c)
 	carAbs := r.m.AbsPath(carRel)
@@ -341,10 +416,10 @@ func (r *runner) one(ctx context.Context, c string, sources []Source, firstPass 
 	if err != nil {
 		if err := r.recordFailed(c, []manifest.Attempt{{Source: "check", Error: "not a valid CID: " + err.Error()}}, !firstPass); err != nil {
 			r.stop(err)
-			return outAbandoned
+			return outAbandoned, nil
 		}
 		r.emit(Event{Kind: EvFailed, CID: c, Err: err, Done: int(pr.done.Add(1)), Total: pr.total})
-		return outFailed
+		return outFailed, nil
 	}
 
 	// A verified CAR already in place counts: an earlier run may have
@@ -352,18 +427,18 @@ func (r *runner) one(ctx context.Context, c string, sources []Source, firstPass 
 	if st, err := carfile.VerifyFile(carAbs, id); err == nil {
 		if err := r.recordExisting(c, carRel, st); err != nil {
 			r.stop(err)
-			return outAbandoned
+			return outAbandoned, nil
 		}
 		r.emit(Event{Kind: EvBackedUp, CID: c, Source: "existing backup", Done: int(pr.done.Add(1)), Total: pr.total})
-		return outOK
+		return outOK, nil
 	}
 
 	var attempts []manifest.Attempt
-	skipped := false
+	var unanswered []Source
 	for _, s := range sources {
 		b := r.breakers[s.Name()]
 		if firstPass && b.isSetAside() {
-			skipped = true
+			unanswered = append(unanswered, s)
 			continue
 		}
 		st, detail, err := s.Fetch(ctx, id, r.tmpDir, r.limits[c])
@@ -379,10 +454,10 @@ func (r *runner) one(ctx context.Context, c string, sources []Source, firstPass 
 				}
 				if err := r.recordOK(c, src, carRel, stats, attempts, !firstPass); err != nil {
 					r.stop(err)
-					return outAbandoned
+					return outAbandoned, nil
 				}
 				r.emit(Event{Kind: EvBackedUp, CID: c, Source: src, Done: int(pr.done.Add(1)), Total: pr.total})
-				return outOK
+				return outOK, nil
 			}
 		}
 		if blockfrost.IsStop(err) || isDiskFull(err) || errors.Is(err, ErrSave) {
@@ -390,29 +465,34 @@ func (r *runner) one(ctx context.Context, c string, sources []Source, firstPass 
 				err = fmt.Errorf("%w: %v", ErrDiskFull, err)
 			}
 			r.stop(err)
-			return outAbandoned
+			return outAbandoned, nil
 		}
 		if ctx.Err() != nil {
-			return outAbandoned
+			return outAbandoned, nil
 		}
 		attempts = append(attempts, manifest.Attempt{Source: s.Name(), Error: oneLine(err)})
-		if firstPass && s.Networked() && b.failure(r.cfg.SetAsideAfter) {
+		switch {
+		case kind == passFirst && errors.Is(err, gateway.ErrLimited):
+			unanswered = append(unanswered, s)
+		case kind == passAgain && errors.Is(err, gateway.ErrLimited) && !errors.Is(err, gateway.ErrNotAsked):
+			unanswered = append(unanswered, s)
+		}
+		// A source that was not even asked, because it is being left alone
+		// after a refusal, has not failed again.
+		if firstPass && s.Networked() && !errors.Is(err, gateway.ErrNotAsked) && b.failure(r.cfg.SetAsideAfter) {
 			r.emit(Event{Kind: EvSetAside, Source: s.Name()})
 		}
 	}
 	if err := r.recordFailed(c, attempts, !firstPass); err != nil {
 		r.stop(err)
-		return outAbandoned
+		return outAbandoned, nil
 	}
 	var last error
 	if len(attempts) > 0 {
 		last = errors.New(attempts[len(attempts)-1].Error)
 	}
-	r.emit(Event{Kind: EvFailed, CID: c, Err: last, Done: int(pr.done.Add(1)), Total: pr.total})
-	if skipped {
-		return outFailedWithSkips
-	}
-	return outFailed
+	r.emit(Event{Kind: EvFailed, CID: c, Err: last, Again: len(unanswered) > 0, Done: int(pr.done.Add(1)), Total: pr.total})
+	return outFailed, unanswered
 }
 
 // writeVerified writes the CAR beside its final name, reads it back and

@@ -224,12 +224,13 @@ func runBackup(ctx context.Context, u *UI, m *manifest.Manifest, opt Options, so
 
 	runCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	notes := &slowNotes{now: opt.now}
 	res, err := backup.Run(runCtx, m, backup.Config{
 		Sources:       sources,
 		Concurrency:   opt.Concurrency,
 		SetAsideAfter: opt.SetAsideAfter,
 		Reverify:      opt.Reverify,
-		OnEvent:       func(e backup.Event) { showEvent(u, e, logger) },
+		OnEvent:       func(e backup.Event) { showEvent(u, e, logger, notes) },
 	})
 	if err != nil {
 		u.Say("The backup could not run: %v", err)
@@ -675,21 +676,70 @@ func describeSource(s backup.Source) string {
 	return s.Name()
 }
 
-func showEvent(u *UI, e backup.Event, logger *slog.Logger) {
+// slowNotes keeps the notes about a source that is limiting requests to one
+// a minute for each source. A long run can meet hundreds of these waits, and
+// every one is still written to the log.
+type slowNotes struct {
+	now  func() time.Time
+	last map[string]time.Time
+}
+
+// due reports whether a note about source should be shown now.
+func (n *slowNotes) due(source string) bool {
+	t := n.now()
+	if last, ok := n.last[source]; ok && t.Sub(last) < time.Minute {
+		return false
+	}
+	if n.last == nil {
+		n.last = map[string]time.Time{}
+	}
+	n.last[source] = t
+	return true
+}
+
+func showEvent(u *UI, e backup.Event, logger *slog.Logger, notes *slowNotes) {
 	switch e.Kind {
 	case backup.EvBackedUp:
 		u.Say("[%d/%d] saved      %s  (from %s)", e.Done, e.Total, e.CID, e.Source)
 		logger.Info("backed up", "cid", e.CID, "source", e.Source)
 	case backup.EvFailed:
+		if e.Again {
+			// Not a failure yet: some source has not answered for this
+			// file, and is asked at the end.
+			u.Say("[%d/%d] not yet    %s  (%v)", e.Done, e.Total, e.CID, e.Err)
+			logger.Info("not backed up yet", "cid", e.CID, "err", e.Err)
+			break
+		}
 		u.Say("[%d/%d] NOT SAVED  %s  (%v)", e.Done, e.Total, e.CID, e.Err)
 		logger.Warn("not backed up", "cid", e.CID, "err", e.Err)
 	case backup.EvSetAside:
-		u.Say("Note: %s has not found any of your files so far, so it is being skipped", e.Source)
-		u.Say("      for now. Anything nothing else can find gets one more try with it at the end.")
+		u.Say("Note: %s failed several files in a row, so it is being skipped for now.", e.Source)
+		u.Say("      The program comes back to it before the backup finishes, for the files")
+		u.Say("      that nothing else can provide and that it has not answered for.")
 		logger.Info("set aside", "source", e.Source)
+	case backup.EvSlowed:
+		if notes.due(e.Source) {
+			u.Say("Note: %s is limiting how many requests it accepts.", e.Source)
+			u.Say("      Leaving it alone for %s, then asking again.", waitWords(e.Wait))
+		}
+		logger.Info("slowed", "source", e.Source, "wait", e.Wait.String())
 	case backup.EvRetrying:
-		u.Say("Trying %d remaining files again with the sources skipped earlier...", e.Total)
+		u.Say("Asking again for %d files, at the sources that have not answered for them yet...", e.Total)
+		logger.Info("last pass", "files", e.Total)
 	}
+}
+
+// waitWords says a wait in whole seconds, or from two minutes on in whole
+// minutes, rounded up.
+func waitWords(d time.Duration) string {
+	if d >= 2*time.Minute {
+		return fmt.Sprintf("%d minutes", int((d+time.Minute-1)/time.Minute))
+	}
+	secs := int((d + time.Second - 1) / time.Second)
+	if secs <= 1 {
+		return "1 second"
+	}
+	return fmt.Sprintf("%d seconds", secs)
 }
 
 func stopNote(err error, now time.Time) string {

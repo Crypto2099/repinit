@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/crypto2099/repinit/internal/backup"
 	"github.com/crypto2099/repinit/internal/manifest"
 	"github.com/crypto2099/repinit/internal/report"
 	"github.com/crypto2099/repinit/internal/testutil"
@@ -557,5 +560,82 @@ func TestWizardStep5WithNothingBackedUpOffersNoNode(t *testing.T) {
 	out := run(t, Options{Dir: t.TempDir(), LocalNode: gone.URL, BlockfrostURL: bf.URL, Filebase: "none", NodeWait: time.Millisecond}, secretID+"\n\n")
 	if !strings.Contains(out, "Nothing is backed up yet, so there is nothing to pin.") || strings.Contains(out, "Look for an IPFS node") {
 		t.Errorf("step 5 with nothing backed up:\n%s", out)
+	}
+}
+
+func TestWaitWords(t *testing.T) {
+	for d, want := range map[time.Duration]string{
+		0:                       "1 second",
+		400 * time.Millisecond:  "1 second",
+		time.Second:             "1 second",
+		1001 * time.Millisecond: "2 seconds",
+		5 * time.Second:         "5 seconds",
+		time.Minute:             "60 seconds",
+		119 * time.Second:       "119 seconds",
+		2 * time.Minute:         "2 minutes",
+		121 * time.Second:       "3 minutes",
+		10 * time.Minute:        "10 minutes",
+	} {
+		if got := waitWords(d); got != want {
+			t.Errorf("waitWords(%s) = %q, want %q", d, got, want)
+		}
+	}
+}
+
+func TestNotesAboutSourcesThatLimitOrFail(t *testing.T) {
+	var out bytes.Buffer
+	u := NewTestUI(strings.NewReader(""), &out)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	clock := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	notes := &slowNotes{now: func() time.Time { return clock }}
+	slowed := func(source string, wait time.Duration) {
+		showEvent(u, backup.Event{Kind: backup.EvSlowed, Source: source, Wait: wait}, logger, notes)
+	}
+
+	slowed("gateway a.example", 5*time.Second)
+	if got := out.String(); !strings.Contains(got, "Note: gateway a.example is limiting how many requests it accepts.") ||
+		!strings.Contains(got, "Leaving it alone for 5 seconds, then asking again.") {
+		t.Fatalf("note:\n%s", got)
+	}
+	// Within a minute the same source is not noted again; another one is.
+	clock = clock.Add(30 * time.Second)
+	slowed("gateway a.example", 10*time.Second)
+	slowed("gateway b.example", 20*time.Second)
+	if got := out.String(); strings.Count(got, "a.example") != 1 || strings.Count(got, "b.example") != 1 ||
+		!strings.Contains(got, "for 20 seconds") || strings.Contains(got, "10 seconds") {
+		t.Fatalf("notes:\n%s", got)
+	}
+	clock = clock.Add(31 * time.Second)
+	slowed("gateway a.example", 10*time.Second)
+	if got := out.String(); strings.Count(got, "a.example") != 2 || !strings.Contains(got, "for 10 seconds") {
+		t.Fatalf("notes:\n%s", got)
+	}
+
+	out.Reset()
+	showEvent(u, backup.Event{Kind: backup.EvSetAside, Source: "gateway a.example"}, logger, notes)
+	showEvent(u, backup.Event{Kind: backup.EvRetrying, Total: 3}, logger, notes)
+	got := out.String()
+	for _, want := range []string{
+		"Note: gateway a.example failed several files in a row, so it is being skipped for now.",
+		"The program comes back to it before the backup finishes, for the files",
+		"that nothing else can provide and that it has not answered for.",
+		"Asking again for 3 files, at the sources that have not answered for them yet",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
+	}
+
+	// A file that some source has not answered for is not reported as lost
+	// while it still has that source to ask.
+	out.Reset()
+	failed := backup.Event{Kind: backup.EvFailed, CID: "QmExample", Err: errors.New("no luck"), Done: 2, Total: 5}
+	showEvent(u, failed, logger, notes)
+	failed.Again = true
+	showEvent(u, failed, logger, notes)
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 || !strings.Contains(lines[0], "NOT SAVED  QmExample") ||
+		strings.Contains(lines[1], "NOT SAVED") || !strings.Contains(lines[1], "not yet    QmExample") {
+		t.Fatalf("lines:\n%s", out.String())
 	}
 }

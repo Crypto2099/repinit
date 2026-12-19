@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 
 	"golang.org/x/term"
 )
@@ -18,6 +19,9 @@ type UI struct {
 	out   io.Writer
 	inFd  int
 	isTTY bool
+	// mu keeps whole lines apart when workers print, such as a note that
+	// a service asked to slow down.
+	mu sync.Mutex
 }
 
 // NewUI returns a UI on the given input and output.
@@ -36,6 +40,8 @@ func (u *UI) Interactive() bool { return u.isTTY }
 
 // Say prints a line.
 func (u *UI) Say(format string, a ...any) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
 	fmt.Fprintf(u.out, format+"\n", a...)
 }
 
