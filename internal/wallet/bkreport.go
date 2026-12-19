@@ -111,7 +111,7 @@ func buildReport(p *bplan, checks map[string]*checkRec, sel *selection, rows []i
 		case c == nil:
 			who["not checked"]++
 		case c.Limited:
-			who["not answered: the gateways refused for coming too soon"]++
+			who["not answered: a gateway refused for coming too soon or could not be reached"]++
 		case c.PathError != "":
 			who["path not followed"]++
 		case !c.Found:
@@ -147,7 +147,7 @@ func buildReport(p *bplan, checks map[string]*checkRec, sel *selection, rows []i
 			}
 		})
 		if len(reasons) > 0 {
-			w("  Why backups failed (the last source's answer):")
+			w("  Why backups failed:")
 			writeCounts(&b, reasons)
 		}
 	}
@@ -157,6 +157,11 @@ func buildReport(p *bplan, checks map[string]*checkRec, sel *selection, rows []i
 	w("TYPES OF THE NAMED FILES")
 	types := map[string]int{}
 	for _, r := range rows {
+		// Only rows that wrote a file: a row that points at another
+		// reference's file has no type of its own.
+		if r.Status != stSaved && r.Status != stInline && r.Status != stWeb {
+			continue
+		}
 		if r.File == "" || !strings.HasPrefix(r.File, mediaDirName+"/") {
 			continue
 		}
@@ -280,24 +285,60 @@ func routingClass(c *checkRec) string {
 	return "announced by other nodes only"
 }
 
-// failureClass names why a backup failed, from the last source's error.
+// failureClass names why a backup failed, from the most telling attempt: a
+// transfer cut off, a stall or a not-found says more about the content than
+// a refusal for coming too soon, which is the class only when every source
+// asked refused. What the check kept is not a source that answered.
 func failureClass(at []manifest.Attempt, adv Advice) string {
-	e := strings.ToLower(at[len(at)-1].Error)
-	switch {
-	case strings.Contains(e, "too many requests") || strings.Contains(e, "limiting"):
-		return "the gateway refused for coming too soon"
-	case strings.Contains(e, "stalled") || strings.Contains(e, "no answer within"):
-		return "the transfer stalled or got no answer"
-	case strings.Contains(e, "missing") || strings.Contains(e, "incomplete") || strings.Contains(e, "not complete"):
-		return "the gateway's CAR ended before the DAG was complete"
-	case strings.Contains(e, "http 404") || strings.Contains(e, "http 504") || strings.Contains(e, "could not find"):
-		return "the gateway could not find it this time"
-	case strings.Contains(e, "limit") || strings.Contains(e, "too large") || strings.Contains(e, "more data than"):
-		return adv.OverSize
-	case strings.Contains(e, "larger than 2 mib"):
-		return "a block over 2 MiB"
+	best, bestRank := "", 99
+	refused := false
+	var last string
+	for _, a := range at {
+		if a.Source == (localSource{}).Name() {
+			continue
+		}
+		last = a.Error
+		class, rank := attemptClass(a.Error, adv)
+		if class == "" {
+			refused = true
+			continue
+		}
+		if rank < bestRank {
+			best, bestRank = class, rank
+		}
 	}
-	return "other: " + netutil.Clean(at[len(at)-1].Error, 80)
+	switch {
+	case best != "":
+		return best
+	case refused:
+		return "the gateway refused for coming too soon"
+	case last == "" && len(at) > 0:
+		last = at[len(at)-1].Error
+	}
+	return "other: " + netutil.Clean(last, 80)
+}
+
+// attemptClass names what one attempt's error says, with its rank, lowest
+// first. A refusal for rate has no class.
+func attemptClass(msg string, adv Advice) (string, int) {
+	e := strings.ToLower(msg)
+	switch {
+	case strings.Contains(e, "cut the transfer off"):
+		return "the gateway cut the transfer off partway", 0
+	case strings.Contains(e, "too many requests") || strings.Contains(e, "limiting"):
+		return "", 0
+	case strings.Contains(e, "stalled") || strings.Contains(e, "no answer within"):
+		return "the transfer stalled or got no answer", 1
+	case strings.Contains(e, "missing") || strings.Contains(e, "incomplete") || strings.Contains(e, "not complete"):
+		return "the gateway's CAR ended before the DAG was complete", 2
+	case strings.Contains(e, "http 404") || strings.Contains(e, "http 504") || strings.Contains(e, "could not find"):
+		return "the gateway could not find it this time", 3
+	case strings.Contains(e, "limit") || strings.Contains(e, "too large") || strings.Contains(e, "more data than"):
+		return adv.OverSize, 4
+	case strings.Contains(e, "larger than 2 mib"):
+		return "a block over 2 MiB", 4
+	}
+	return "other: " + netutil.Clean(msg, 80), 5
 }
 
 func writeList(b *strings.Builder, title string, p *bplan, rows []indexRow, match func(string) bool) {
