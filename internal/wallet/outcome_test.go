@@ -144,3 +144,41 @@ func TestContentTooLargeForTheDriveIsLeftOutWithItsReason(t *testing.T) {
 		t.Errorf("outcome %+v", o)
 	}
 }
+
+// On a drive with a file size limit no download may run past it, whatever
+// the cap and whatever the root block said: a root block that understates
+// its size is a failure of that one file, not of the whole drive.
+func TestDownloadLimitNeverPassesWhatTheDriveCanHold(t *testing.T) {
+	root, _ := cid.Decode(testutil.CidV0)
+	tg := &btarget{Key: canonical(root), Root: root, asked: true, base: true}
+	checks := map[string]*checkRec{tg.Key: {Key: tg.Key, Found: true, End: root.String(), Kind: "file", DAGBytes: 1 << 20}}
+	p := &bplan{targets: []*btarget{tg}}
+	for _, tc := range []struct{ cap, want int64 }{{0, 4 << 30}, {100_000_000, 100_000_000}, {8 << 30, 4 << 30}} {
+		s := selectTargetsMax(p, checks, tc.cap, tc.cap, 4<<30)
+		if got := s.limitOf[tg.Key]; got != tc.want {
+			t.Errorf("cap %d: limit %d, want %d", tc.cap, got, tc.want)
+		}
+	}
+	if got := selectTargetsMax(p, checks, 0, 0, 0).limitOf[tg.Key]; got != 0 {
+		t.Errorf("no drive limit: %d", got)
+	}
+}
+
+// A reference to the content already saved as the token's image is saved
+// for that token: it does not make the token a partly saved one.
+func TestSameContentAsTheImageCountsAsSavedForItsToken(t *testing.T) {
+	p := &bplan{
+		records: []record{{Fingerprint: fp(1)}, {Fingerprint: fp(2)}},
+		refs: []bref{
+			{asset: 0, role: roleImage, class: "ipfs", key: "a"},
+			{asset: 0, role: roleLogo, class: "ipfs", key: "a"},
+			{asset: 1, role: roleImage, class: "ipfs", key: "b"},
+			{asset: 1, role: roleLogo, class: "ipfs", key: "b"},
+		},
+	}
+	rows := []indexRow{{Status: stSaved}, {Status: stSameAsImage}, {Status: "not found"}, {Status: "not found"}}
+	o := runOutcome(p, rows)
+	if o.Every != 1 || o.Some != 0 || o.None != 1 || o.Same != 1 {
+		t.Errorf("outcome %+v", o)
+	}
+}

@@ -590,6 +590,15 @@ func selectTargetsMax(p *bplan, checks map[string]*checkRec, capBase, capOther, 
 			}
 		}
 	}
+	if maxFile > 0 {
+		// No download may pass what the drive can hold, whatever the root
+		// block declared.
+		for k, v := range s.limitOf {
+			if v == 0 || v > maxFile {
+				s.limitOf[k] = maxFile
+			}
+		}
+	}
 	return s
 }
 
