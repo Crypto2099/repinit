@@ -141,47 +141,6 @@ func wantFoundBy(t *testing.T, recs map[string]*checkRec, cs []cid.Cid, gw strin
 	}
 }
 
-// A gateway whose every miss was also missed by the other, ten times, with
-// nobody out-finding it, is asked alone about what nobody announces; before
-// that the other is asked too.
-func TestAGatewayThatFindsNothingTheOtherMissesIsGivenUp(t *testing.T) {
-	noPace(t)
-	dag := testutil.NewMemDAG()
-	announced := someCIDs(t, dag, 100, 3, true)
-	nobody := someCIDs(t, dag, 200, 30, false)
-	g1 := newBlockGateway(t, dag, 200)
-	g2 := newBlockGateway(t, dag, 404)
-	dir := filepath.Join(t.TempDir(), "work")
-	runCheck(t, dir, all(announced, nobody), []string{g1.URL, g2.URL}, annSet(announced...))
-	if n := g2.n.Load(); n != minBothMissed {
-		t.Errorf("the second gateway was asked %d times, want %d", n, minBothMissed)
-	}
-	recs := checkRecs(t, dir)
-	wantNotFound(t, recs, nobody)
-	wantFoundBy(t, recs, announced, g1.URL)
-}
-
-// The same, from an earlier run's records: the gateway that refuses is
-// first in the list and is not asked.
-func TestAnEarlierRunsHistoryGivesAGatewayUp(t *testing.T) {
-	noPace(t)
-	dag := testutil.NewMemDAG()
-	found := someCIDs(t, dag, 300, 3, true)
-	earlier := someCIDs(t, dag, 350, 12, false)
-	dir := filepath.Join(t.TempDir(), "work")
-	g1 := newBlockGateway(t, dag, 200)
-	g2 := newBlockGateway(t, dag, 404)
-	runCheck(t, dir, all(found, earlier), []string{g1.URL, g2.URL}, nil)
-	g2.status.Store(429)
-	g2.n.Store(0)
-	left := someCIDs(t, dag, 400, 10, false)
-	runCheck(t, dir, left, []string{g2.URL, g1.URL}, nil)
-	if n := g2.n.Load(); n != 0 {
-		t.Errorf("the refusing gateway was asked %d times", n)
-	}
-	wantNotFound(t, checkRecs(t, dir), left)
-}
-
 // In a fresh folder the first target that only the second gateway finds
 // must not make it the only gateway asked: what only the first has is
 // found.
@@ -260,7 +219,9 @@ func TestAGatewayThatRefusesIsDemoted(t *testing.T) {
 	if n := g1.n.Load(); n != 1 {
 		t.Errorf("the refusing gateway was asked %d times, want 1", n)
 	}
-	wantFoundBy(t, checkRecs(t, dir), more, g2.URL)
+	recs := checkRecs(t, dir)
+	wantFoundBy(t, recs, more, g2.URL)
+	notAskedFirst(t, recs, more[1:], g1.URL)
 }
 
 // A connection error or a server error is not an answer about the block:
@@ -292,42 +253,57 @@ func TestUnavailableIsNotAnswered(t *testing.T) {
 }
 
 // leaderHistory runs a check in which both gateways were asked about
-// twelve targets nobody has, and the first found three the second missed: it
-// then leads. The second serves dagB.
+// twelve targets nobody has, and the first found three the second was never
+// asked about, as in the large wallet's history. The second serves dagB.
 func leaderHistory(t *testing.T) (dagA, dagB *testutil.MemDAG, dir string, g1, g2 *blockGateway) {
 	dagA, dagB = testutil.NewMemDAG(), testutil.NewMemDAG()
 	dir = filepath.Join(t.TempDir(), "work")
 	g1 = newBlockGateway(t, dagA, 200)
 	g2 = newBlockGateway(t, dagB, 200)
-	runCheck(t, dir, all(someCIDs(t, dagA, 1000, 3, true), someCIDs(t, testutil.NewMemDAG(), 1100, 12, false)), []string{g2.URL, g1.URL}, nil)
+	runCheck(t, dir, all(someCIDs(t, dagA, 1000, 3, true), someCIDs(t, testutil.NewMemDAG(), 1100, 12, false)), []string{g1.URL, g2.URL}, nil)
 	g1.n.Store(0)
 	g2.n.Store(0)
 	return
 }
 
-// A leader that fails once is asked alone again after it next gives a
-// block, and not before: the second gateway is asked about the target it
-// fails on and the one only it has, and about none of the ten nobody has.
-func TestALeaderThatRecoversLeadsAgain(t *testing.T) {
+// A leader that fails once goes last, and is asked first again after it
+// next gives a block: the second gateway is asked about the target the
+// leader fails on and the one only the leader has, and about none of the
+// five files the leader holds after that.
+func TestALeaderThatRecoversIsAskedFirstAgain(t *testing.T) {
 	noPace(t)
 	dagA, dagB, dir, g1, g2 := leaderHistory(t)
 	g1.failFirst = 1
 	first := someCIDs(t, dagB, 1200, 1, true)
 	onlyLeader := someCIDs(t, dagA, 1300, 1, true)
-	nobody := someCIDs(t, testutil.NewMemDAG(), 1400, 10, false)
-	runCheck(t, dir, all(first, onlyLeader, nobody), []string{g1.URL, g2.URL}, annSet(first...))
+	later := someCIDs(t, dagA, 1400, 5, true)
+	runCheck(t, dir, all(first, onlyLeader, later), []string{g1.URL, g2.URL}, annSet(first...))
 	recs := checkRecs(t, dir)
 	wantFoundBy(t, recs, first, g2.URL)
-	wantFoundBy(t, recs, onlyLeader, g1.URL)
-	wantNotFound(t, recs, nobody)
+	wantFoundBy(t, recs, all(onlyLeader, later), g1.URL)
 	if n := g2.n.Load(); n != 2 {
 		t.Errorf("the second gateway was asked %d times, want 2", n)
 	}
 }
 
-// A leader that refuses is not asked alone about what nobody announces:
-// the other gateway is asked, and has the files.
-func TestALeaderThatRefusesIsNotAskedAlone(t *testing.T) {
+// A history like the large wallet's, in which both gateways missed many
+// targets together, and then one failure of the leader: the files only the
+// leader holds are found, not recorded as not found.
+func TestAFailureOfTheLeaderAfterSharedMissesLeavesItsFilesFound(t *testing.T) {
+	noPace(t)
+	dagA, dagB, dir, g1, g2 := leaderHistory(t)
+	g1.failFirst = 1
+	onlyB := someCIDs(t, dagB, 1700, 1, true)
+	onlyA := someCIDs(t, dagA, 1800, 5, true)
+	runCheck(t, dir, all(onlyB, onlyA), []string{g1.URL, g2.URL}, annSet(onlyB...))
+	recs := checkRecs(t, dir)
+	wantFoundBy(t, recs, onlyB, g2.URL)
+	wantFoundBy(t, recs, onlyA, g1.URL)
+}
+
+// A leader that refuses goes last: asked once, it is not asked again for
+// files the other gateway has.
+func TestALeaderThatRefusesGoesLast(t *testing.T) {
 	noPace(t)
 	_, dagB, dir, g1, g2 := leaderHistory(t)
 	g1.status.Store(429)
@@ -335,4 +311,20 @@ func TestALeaderThatRefusesIsNotAskedAlone(t *testing.T) {
 	held := someCIDs(t, dagB, 1600, 5, true)
 	runCheck(t, dir, all(first, held), []string{g1.URL, g2.URL}, annSet(first...))
 	wantFoundBy(t, checkRecs(t, dir), all(first, held), g2.URL)
+	notAskedFirst(t, checkRecs(t, dir), held, g1.URL)
+}
+
+// notAskedFirst says none of the targets' records has an attempt at gw: it
+// was not asked, because another gateway found the target first.
+func notAskedFirst(t *testing.T, recs map[string]*checkRec, cs []cid.Cid, gw string) {
+	t.Helper()
+	for _, c := range cs {
+		if r := recs[canonical(c)]; r != nil {
+			for _, a := range r.Attempts {
+				if a.Gateway == gw {
+					t.Errorf("%s: %s was asked first", c, gw)
+				}
+			}
+		}
+	}
 }

@@ -136,11 +136,6 @@ type checker struct {
 	// reached in this run.
 	given  map[string]int
 	failed map[string]bool
-	// wins counts targets one gateway missed and another found; both counts
-	// targets two gateways were each asked about and both missed. Both
-	// come from earlier runs' records and this run's.
-	wins map[[2]string]int
-	both map[[2]string]int
 }
 
 // run checks every target that has no result yet, and returns the latest
@@ -153,7 +148,6 @@ func (ck *checker) run(ctx context.Context, targets []*btarget, recheck bool) (m
 	}
 	ck.mu.Lock()
 	ck.given, ck.failed = map[string]int{}, map[string]bool{}
-	ck.wins, ck.both = map[[2]string]int{}, map[[2]string]int{}
 	err = readHistory(path, ck.noteRecord)
 	ck.mu.Unlock()
 	if err != nil {
@@ -361,20 +355,11 @@ func (ck *checker) one(ctx context.Context, t *btarget) (*checkRec, error) {
 	return rec, nil
 }
 
-// minBothMissed is how many targets two gateways must both have been asked
-// about, and both missed, before one of them is no longer asked alone.
-const minBothMissed = 10
-
 // askersFor says whom to ask about a target, in order. The gateways are
 // ranked by the root blocks they have given, in earlier runs and this one,
 // most first, ties in list order, and a gateway that has failed in this run
-// last. Every gateway is asked, so a target is recorded as not found only
-// when every gateway answered that it had not found it, with one exception
-// for a target nobody announces: a gateway that is out-found by no other and
-// whose every other gateway has missed at least minBothMissed targets that it
-// missed too is given up on for such targets, and is asked alone, with the
-// user's node after it. A gateway that has failed in this run is never asked
-// alone. A gateway that is not asked records no attempt.
+// last. Ranking decides only the order: every gateway is asked before a
+// target is recorded as not found, and the user's node comes after them.
 func (ck *checker) askersFor(rec *checkRec) []blockAsker {
 	ck.mu.Lock()
 	defer ck.mu.Unlock()
@@ -393,72 +378,18 @@ func (ck *checker) askersFor(rec *checkRec) []blockAsker {
 		}
 		return ck.given[gws[i].name()] > ck.given[gws[j].name()]
 	})
-	if rec.Routing != nil && !rec.Routing.Announced() && len(gws) > 1 {
-		for _, a := range gws {
-			if ck.given[a.name()] > 0 && !ck.failed[a.name()] && ck.leads(a.name(), gws) {
-				return append([]blockAsker{a}, rest...)
-			}
-		}
-	}
 	return append(gws, rest...)
-}
-
-// leads says no other gateway has found what name missed, and every other
-// gateway has missed minBothMissed targets that name missed too. The caller
-// holds ck.mu.
-func (ck *checker) leads(name string, gws []blockAsker) bool {
-	for _, o := range gws {
-		other := o.name()
-		if other == name {
-			continue
-		}
-		if ck.wins[[2]string{other, name}] > 0 || ck.both[pairKey(name, other)] < minBothMissed {
-			return false
-		}
-	}
-	return true
-}
-
-func pairKey(a, b string) [2]string {
-	if b < a {
-		a, b = b, a
-	}
-	return [2]string{a, b}
 }
 
 // noteRecord counts a finished record toward the ranking. The caller holds
 // ck.mu, or is the only one running.
 func (ck *checker) noteRecord(rec *checkRec) {
-	names := map[string]bool{}
+	if !rec.Found {
+		return
+	}
 	for _, a := range ck.askers {
-		if _, ok := a.(gatewayAsker); ok {
-			names[a.name()] = true
-		}
-	}
-	if rec.Found && names[rec.Gateway] {
-		ck.given[rec.Gateway]++
-	}
-	// Gateways that answered that they did not have a block of this target.
-	var missed []string
-	seen := map[string]bool{}
-	for _, a := range rec.Attempts {
-		if names[a.Gateway] && !a.Limited && !a.Unavailable && !seen[a.Gateway] {
-			seen[a.Gateway] = true
-			missed = append(missed, a.Gateway)
-		}
-	}
-	switch {
-	case rec.Found:
-		for _, m := range missed {
-			if m != rec.Gateway && names[rec.Gateway] {
-				ck.wins[[2]string{rec.Gateway, m}]++
-			}
-		}
-	case rec.PathError == "" && !rec.Limited:
-		for x := range missed {
-			for y := x + 1; y < len(missed); y++ {
-				ck.both[pairKey(missed[x], missed[y])]++
-			}
+		if _, ok := a.(gatewayAsker); ok && a.name() == rec.Gateway {
+			ck.given[rec.Gateway]++
 		}
 	}
 }
