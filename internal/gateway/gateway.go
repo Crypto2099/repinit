@@ -8,6 +8,7 @@ package gateway
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/ipfs/go-cid"
+	mh "github.com/multiformats/go-multihash"
 
 	"github.com/crypto2099/repinit/internal/carfile"
 	"github.com/crypto2099/repinit/internal/netutil"
@@ -106,7 +108,7 @@ type Client struct {
 
 	mu      sync.Mutex
 	next    time.Time // pacing: no request starts before this
-	answers uint64    // requests the gateway has answered, a refusal for rate apart
+	live    uint64    // answers that show the gateway working; see answered and Block
 	rest    time.Time // after a refusal: no request starts before this
 	told    time.Time // the rest that OnLimited has been called for
 	turns   uint64    // turns given so far; each carries its number
@@ -120,6 +122,8 @@ type Client struct {
 	floor  chan struct{} // held by the refused Fetch that is asking again
 	queued int           // refused Fetches that hold the floor or wait for it
 	clear  chan struct{} // closed when queued returns to zero
+
+	probing bool // a probe is on its way; see probe
 }
 
 func New(base string) *Client {
@@ -179,6 +183,19 @@ func (g *Client) Fetch(ctx context.Context, c cid.Cid, s *carfile.Store) error {
 // sharing the client's turns with Fetch. idle, if above zero, replaces Idle
 // for this request: a block the gateway has comes within seconds, and one
 // it lacks runs to the timeout.
+//
+// A request the gateway accepted and never answered is the gateway
+// searching, and not unavailability (IsUnavailable), only if the gateway
+// showed it was working while the request was pending: it answered another
+// request after this one was sent, with anything but a refusal for rate or a
+// server error other than 504. Gateways answer "not found" only after 30 to
+// 85 seconds, so a gateway asked only for blocks nobody has may answer
+// nothing within a short idle though it is working. A request still
+// unanswered after a third of its idle, while the gateway has given no such
+// answer since it was sent, therefore has the client send a probe (see
+// probe), whose answer is such an answer when it comes before this request
+// runs out of time. A third leaves the probe two thirds of the idle; at
+// gateway.pinata.cloud an answer of any kind takes 5 to 7 seconds.
 func (g *Client) Block(ctx context.Context, c cid.Cid, idle time.Duration) ([]byte, error) {
 	var data []byte
 	err := g.ask(ctx, func(answered func()) error {
@@ -357,11 +374,17 @@ func (g *Client) turn(ctx context.Context, holding bool) (uint64, error) {
 	}
 }
 
-// answered records an answer other than a refusal for coming too soon.
-func (g *Client) answered() {
+// answered records an answer other than a refusal for coming too soon,
+// with its status. Any such answer ends a run of refusals. Only one that is
+// not a server error, or is a 504 (a gateway that timed out searching),
+// shows the gateway working: a 502, a 503 or a CDN's 52x may come from in
+// front of a gateway that is not.
+func (g *Client) answered(code int) {
 	g.mu.Lock()
 	g.inRow = 0
-	g.answers++
+	if code < 500 || code == http.StatusGatewayTimeout {
+		g.live++
+	}
 	g.mu.Unlock()
 }
 
@@ -463,7 +486,7 @@ func (g *Client) fetch(ctx context.Context, c cid.Cid, s *carfile.Store, answere
 			retryAfter: retryAfter(resp.Header.Get("Retry-After"), time.Now()),
 		}
 	}
-	g.answered()
+	g.answered(resp.StatusCode)
 	answered()
 	if resp.StatusCode != http.StatusOK {
 		return statusError(resp)
@@ -525,10 +548,10 @@ func (m *markedReader) cut(err error) bool {
 	return errors.Is(err, io.ErrUnexpectedEOF)
 }
 
-func (g *Client) answerCount() uint64 {
+func (g *Client) liveCount() uint64 {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.answers
+	return g.live
 }
 
 // block makes one raw block request. It calls answered once the gateway
@@ -543,13 +566,19 @@ func (g *Client) block(ctx context.Context, c cid.Cid, idle time.Duration, answe
 	// Whether the request reached the gateway: an error before that is
 	// the gateway being out of reach, not an answer about the block.
 	var wrote atomic.Bool
-	var answersAtWrite atomic.Uint64
+	var liveAtWrite atomic.Uint64
+	var probeTimer atomic.Pointer[time.Timer]
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
 			// A write that failed did not reach the gateway.
 			if info.Err == nil {
-				answersAtWrite.Store(g.answerCount())
+				live := g.liveCount()
+				liveAtWrite.Store(live)
 				wrote.Store(true)
+				t := time.AfterFunc(idle/3, func() { g.probe(parent, idle, live) })
+				if old := probeTimer.Swap(t); old != nil {
+					old.Stop()
+				}
 			}
 		},
 	})
@@ -562,6 +591,9 @@ func (g *Client) block(ctx context.Context, c cid.Cid, idle time.Duration, answe
 	req.Header.Set("Accept", "application/vnd.ipld.raw")
 	req.Header.Set("User-Agent", "repinit")
 	resp, err := g.HTTP.Do(req)
+	if t := probeTimer.Load(); t != nil {
+		t.Stop()
+	}
 	if err != nil {
 		if parent.Err() != nil {
 			return nil, err
@@ -570,15 +602,19 @@ func (g *Client) block(ctx context.Context, c cid.Cid, idle time.Duration, answe
 		// flush to the connection, so a write that failed is read from
 		// the error as well.
 		var op *net.OpError
-		if !wrote.Load() || (errors.As(err, &op) && op.Op == "write") {
+		// A connection closed under the request with no answer is the
+		// same failed write seen from the read side, or, on HTTP/2, this
+		// side closing the shared connection; a timeout shows as a
+		// cancelled context instead.
+		if !wrote.Load() || (errors.As(err, &op) && op.Op == "write") || errors.Is(err, net.ErrClosed) {
 			return nil, &unreachableError{err: err}
 		}
 		if it.Fired() {
 			// Silence after the request was sent is the gateway searching
-			// only if it answered something else meanwhile; otherwise it
-			// may not be working at all.
-			if g.answerCount() <= answersAtWrite.Load() {
-				return nil, &unreachableError{err: fmt.Errorf("no answer within %s, and no other request was answered meanwhile", idle)}
+			// only if it answered something else meanwhile, a probe
+			// included; otherwise it may not be working at all.
+			if g.liveCount() <= liveAtWrite.Load() {
+				return nil, &unreachableError{err: fmt.Errorf("no answer within %s, and nothing the gateway answered meanwhile showed it working", idle)}
 			}
 			return nil, fmt.Errorf("no answer within %s", idle)
 		}
@@ -591,7 +627,7 @@ func (g *Client) block(ctx context.Context, c cid.Cid, idle time.Duration, answe
 			retryAfter: retryAfter(resp.Header.Get("Retry-After"), time.Now()),
 		}
 	}
-	g.answered()
+	g.answered(resp.StatusCode)
 	answered()
 	if resp.StatusCode != http.StatusOK {
 		return nil, statusError(resp)
@@ -611,6 +647,99 @@ func (g *Client) block(ctx context.Context, c cid.Cid, idle time.Duration, answe
 		return nil, fmt.Errorf("the gateway's answer is not the block (Content-Type %q): %w", netutil.Clean(resp.Header.Get("Content-Type"), 80), err)
 	}
 	return data, nil
+}
+
+// probe asks the gateway for a block no cache can hold, and counts a
+// verified answer as one that shows the gateway working (live). The block is
+// that of a new random identity CID, whose bytes are the CID itself: a
+// gateway answers it without searching, but no cache has seen the address,
+// so the answer comes from behind any cache. The empty folder's block, which
+// every node holds, would not do: on 2026-12-20 both default gateways served
+// it from a cache (x-filebase-cache and cf-cache-status HIT), which answers
+// while the gateway behind it is hung. Both served a random identity CID
+// verified, ipfs.filebase.io as a cache miss in 0.4 s and gateway.pinata.cloud
+// in 4.8 s.
+//
+// It is sent for a request that was written when the live count was since,
+// and only if the gateway has shown it is working by no answer after that:
+// otherwise the request's silence already counts as a search. One probe at a
+// time: a request whose timer fires while one is on its way sends none of
+// its own, and the probe's answer counts for every request still pending when
+// it comes. It keeps the client's pace and is not sent while the gateway is
+// being left alone after a refusal, as checked before the pacing wait. Only
+// a verified block counts: a refusal, an error status or anything else shows
+// nothing, and the probe does not record a refusal or end a run of them,
+// which only the requests for content account for.
+func (g *Client) probe(ctx context.Context, idle time.Duration, since uint64) {
+	g.mu.Lock()
+	now := time.Now()
+	if g.probing || g.live > since || g.rest.After(now) {
+		g.mu.Unlock()
+		return
+	}
+	g.probing = true
+	at := g.next
+	if at.Before(now) {
+		at = now
+	}
+	g.next = at.Add(g.Pace)
+	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		g.probing = false
+		g.mu.Unlock()
+	}()
+	if wait := time.Until(at); wait > 0 {
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
+	}
+
+	c, err := probeCID()
+	if err != nil {
+		return
+	}
+	ctx, it := netutil.WithIdleTimeout(ctx, idle)
+	defer it.Stop()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.Base+"/ipfs/"+c.String()+"?format=raw", nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("Accept", "application/vnd.ipld.raw")
+	req.Header.Set("User-Agent", "repinit")
+	resp, err := g.HTTP.Do(req)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+	it.Touch()
+	data, err := io.ReadAll(io.LimitReader(it.Reader(resp.Body), carfile.MaxBlockSize+1))
+	if err != nil || carfile.VerifyBlock(c, data) != nil {
+		return
+	}
+	g.mu.Lock()
+	g.live++
+	g.mu.Unlock()
+}
+
+// probeCID makes a CIDv1 raw identity CID of 16 random bytes.
+func probeCID() (cid.Cid, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return cid.Undef, err
+	}
+	h, err := mh.Encode(b, mh.IDENTITY)
+	if err != nil {
+		return cid.Undef, err
+	}
+	return cid.NewCidV1(cid.Raw, h), nil
 }
 
 // retryAfter reads a Retry-After header, which is a number of seconds or a
@@ -668,8 +797,10 @@ type httpError struct {
 
 func (e *httpError) Error() string { return e.msg }
 
-// unreachableError is a request that failed before it reached the gateway:
-// no address, no connection, no completed TLS handshake.
+// unreachableError is a request that failed before it reached the gateway
+// (no address, no connection, no completed TLS handshake, a failed write),
+// or a raw block request that the gateway never answered while showing
+// nothing else that it was working (see Block).
 type unreachableError struct{ err error }
 
 func (e *unreachableError) Error() string {
@@ -683,7 +814,8 @@ func (e *unreachableError) Unwrap() error { return e.err }
 // idle timeout before the request was written), or a server error other
 // than 504 (a gateway that timed out looking for content is the answer "not
 // found in time"). A request that was sent and then ran out of time, or was
-// cancelled, is not unavailability.
+// cancelled, is not unavailability, except a raw block request during
+// which the gateway answered nothing else (see Block).
 func IsUnavailable(err error) bool {
 	var ue0 *unreachableError
 	if errors.As(err, &ue0) {

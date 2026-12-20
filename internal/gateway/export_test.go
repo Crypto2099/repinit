@@ -1,6 +1,9 @@
 package gateway
 
-import "time"
+import (
+	"net/http"
+	"time"
+)
 
 // RetryAfter reads a Retry-After header.
 func RetryAfter(v string, now time.Time) time.Duration { return retryAfter(v, now) }
@@ -16,7 +19,7 @@ func (g *Client) Refuse(retryAfter time.Duration) time.Duration {
 }
 
 // Answered records an answer other than a refusal.
-func (g *Client) Answered() { g.answered() }
+func (g *Client) Answered() { g.answered(http.StatusOK) }
 
 const (
 	MaxPause  = maxPause
